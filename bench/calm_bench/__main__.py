@@ -1,0 +1,109 @@
+"""Command line: python -m calm_bench <command>."""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import paper
+from .paths import data_dir, runs_dir
+
+
+def _baseline_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--set", default="core",
+                   help="core | selected | extended | comma-separated names (default: core)")
+    p.add_argument("--forecaster", choices=("timesfm", "naive"), default="timesfm")
+    p.add_argument("--device", help="cuda | cpu (default: CALM_DEVICE, else auto)")
+    p.add_argument("--checkpoint", help="local TimesFM .ckpt/.pth instead of the HF checkpoint")
+    p.add_argument("--context-len", type=int, default=512)
+    p.add_argument("--horizon", type=int, default=paper.DEFAULT_HORIZON)
+    p.add_argument("--stride", type=int)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--limit", type=int, help="only the first N series of the set")
+    p.add_argument("--out", type=Path, help="run directory (default: runs/baseline[-naive])")
+    p.add_argument("--resume", action="store_true", help="skip series that already have results")
+
+
+def _run_baseline(a) -> Path:
+    from .baseline import BaselineConfig, run
+    from .datasets import resolve_set
+    from .timesfm_wrapper import make_forecaster
+
+    names = resolve_set(a.set)[: a.limit] if a.limit else resolve_set(a.set)
+    cfg = BaselineConfig(context_len=a.context_len, horizon=a.horizon, stride=a.stride)
+    kw = {"context_len": a.context_len, "horizon_len": max(a.horizon, 128)}
+    if a.forecaster == "timesfm":
+        kw.update(device=a.device, batch_size=a.batch_size, checkpoint_path=a.checkpoint)
+    fc = make_forecaster(a.forecaster, **kw)
+    out = a.out or runs_dir() / ("baseline" if a.forecaster == "timesfm" else "baseline-naive")
+    print(f"{len(names)} series -> {out}  (forecaster={a.forecaster})")
+    run(names, fc, cfg, out, resume=a.resume)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="calm_bench", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    d = sub.add_parser("download", help="fetch + extract TSB-UAD v2 into data/raw")
+    d.add_argument("--url", default=paper.TSB_UAD_V2_URL)
+    d.add_argument("--zip", type=Path, help="use an already-downloaded zip")
+    d.add_argument("--force", action="store_true")
+    sub.add_parser("index", help="index series files under data/raw")
+    sub.add_parser("check-paper", help="confirm the paper's 21 named series are present")
+    s = sub.add_parser("select", help="apply the paper's selection criteria")
+    s.add_argument("--frac", type=float, default=paper.SPLIT_FRAC)
+    s.add_argument("--min-groups", type=int, default=2)
+    _baseline_args(sub.add_parser("baseline", help="static forecaster over the 20%% hold-out"))
+    c = sub.add_parser("compare", help="baseline AUC vs. the paper's Orig. column")
+    c.add_argument("--run", type=Path, help="run directory (default: runs/baseline)")
+    p = sub.add_parser("phase0", help="download, index, check, select, baseline, compare")
+    _baseline_args(p)
+    p.add_argument("--skip-download", action="store_true")
+    p.add_argument("--allow-missing", action="store_true",
+                   help="continue even if paper-named series are missing")
+    a = ap.parse_args(argv)
+
+    from . import datasets
+    from .compare import compare
+
+    if a.cmd == "download":
+        print(datasets.download(a.url, zip_path=a.zip, force=a.force))
+    elif a.cmd == "index":
+        print(f"{len(datasets.build_index())} series indexed -> {data_dir() / 'index.json'}")
+    elif a.cmd == "check-paper":
+        return _report_missing(datasets.check_paper())
+    elif a.cmd == "select":
+        datasets.select_datasets(frac=a.frac, min_groups=a.min_groups)
+    elif a.cmd == "baseline":
+        _run_baseline(a)
+    elif a.cmd == "compare":
+        print(compare(a.run or runs_dir() / "baseline"))
+    elif a.cmd == "phase0":
+        if not (data_dir() / "index.json").exists():
+            if not a.skip_download:
+                datasets.download()
+            print(f"{len(datasets.build_index())} series indexed")
+        rc = _report_missing(datasets.check_paper())
+        if rc and not a.allow_missing:
+            print("Stopping: fix the dataset mapping (D-11) or rerun with --allow-missing.")
+            return rc
+        datasets.select_datasets()
+        out = _run_baseline(a)
+        print()
+        print(compare(out))
+    return 0
+
+
+def _report_missing(missing: dict[str, list[str]]) -> int:
+    if not missing:
+        print(f"All {len(paper.core_set())} paper-named series found.")
+        return 0
+    print(f"{len(missing)} paper-named series not found:")
+    for name, near in missing.items():
+        print(f"  {name}: closest index names {near or '(none)'}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

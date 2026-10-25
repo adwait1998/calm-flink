@@ -1,0 +1,20 @@
+# Data, weights and run outputs are produced by scripts, never committed.
+data/
+models/
+runs/
+*.part
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+build/
+dist/
+
+# Java
+target/
+
+# Local env
+.env
