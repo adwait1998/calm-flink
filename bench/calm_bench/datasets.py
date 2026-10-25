@@ -4,6 +4,7 @@ from __future__ import annotations
 import difflib
 import json
 import random
+import sys
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -38,15 +39,20 @@ def download(url: str = paper.TSB_UAD_V2_URL, dest: Path | None = None,
         tmp = zpath.with_name(zpath.name + ".part")
         print(f"Downloading {url}\n  -> {zpath}")
         req = urllib.request.Request(url, headers={"User-Agent": "calm-bench/0.1"})
+        tty = sys.stdout.isatty()
         with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
             total = int(r.headers.get("Content-Length") or 0)
-            done = 0
+            done, last = 0, 0
             while chunk := r.read(1 << 20):
                 f.write(chunk)
                 done += len(chunk)
-                if total:
-                    print(f"\r  {done / 1e6:,.0f} / {total / 1e6:,.0f} MB", end="", flush=True)
-        print()
+                msg = f"  {done / 1e6:,.0f} / {total / 1e6:,.0f} MB" if total else f"  {done / 1e6:,.0f} MB"
+                if tty:
+                    print("\r" + msg, end="", flush=True)
+                elif done - last >= 100_000_000:     # logs: one line per 100 MB
+                    print(msg, flush=True)
+                    last = done
+        print(f"  downloaded {done / 1e6:,.0f} MB")
         tmp.replace(zpath)
     extract_dir = dest / zpath.stem
     marker = extract_dir / ".extracted"
@@ -271,22 +277,27 @@ def load_selection() -> list[str]:
 
 
 def check_paper(index: dict[str, str] | None = None) -> dict[str, list[str]]:
-    """Missing paper-named series -> close-match suggestions. Empty dict = all present."""
+    """Paper series whose mapped file(s) are missing -> close-match suggestions.
+    Empty dict = every paper series (and every ambiguous candidate) is present."""
     index = index if index is not None else load_index()
     names = list(index)
     missing = {}
-    for n in paper.core_set():
-        if n not in index:
-            contains = [m for m in names if n.lower() in m.lower()][:5]
-            missing[n] = contains or difflib.get_close_matches(n, names, n=5, cutoff=0.6)
+    for n in paper.paper_names():
+        files = paper.AMBIGUOUS.get(n, [paper.ALIASES.get(n, n)])
+        for f in files:
+            if f not in index:
+                contains = [m for m in names if f.lower() in m.lower()][:5]
+                missing[f if f == n else f"{n} -> {f}"] = (
+                    contains or difflib.get_close_matches(f, names, n=5, cutoff=0.6))
     return missing
 
 
 # --------------------------------------------------------------------------- benchmark sets
 
 def resolve_set(spec: str, seed: int = 42, target: int = paper.DATASETS_TEXT_COUNT) -> list[str]:
-    """core | paper: the 21 named series. selected: all passing. extended: core + seeded
-    sample of passing series up to `target` (D-15). Anything else: comma-separated names."""
+    """core | paper: files for the paper's 21 named series (ambiguous names expand to every
+    candidate). selected: all passing. extended: core + a seeded sample of passing series so
+    that paper series + sample = `target` (D-15). Anything else: comma-separated names."""
     if spec in ("core", "paper"):
         return paper.core_set()
     if spec == "selected":
@@ -294,6 +305,7 @@ def resolve_set(spec: str, seed: int = 42, target: int = paper.DATASETS_TEXT_COU
     if spec == "extended":
         core = paper.core_set()
         pool = sorted(set(load_selection()) - set(core))
-        extra = random.Random(seed).sample(pool, k=max(0, min(len(pool), target - len(core))))
+        k = max(0, min(len(pool), target - len(paper.paper_names())))
+        extra = random.Random(seed).sample(pool, k=k)
         return core + sorted(extra)
     return [s.strip() for s in spec.split(",") if s.strip()]

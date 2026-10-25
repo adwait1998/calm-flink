@@ -17,7 +17,7 @@ implementation, with every place the paper is underspecified logged in
 
 | Phase | What | State |
 |---|---|---|
-| 0 | Benchmark harness + static TimesFM baseline (no streaming) | in progress |
+| 0 | Benchmark harness + static TimesFM baseline (no streaming) | **done**: reproduces the paper's baseline ([results](docs/phase0-results.md)) |
 | 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference) | not started |
 | 2 | LLM judge with delayed judgment, cache and budget cap | not started |
 | 3 | Closed loop: batching, fine-tune worker, in-flight model swap | not started |
@@ -26,6 +26,13 @@ implementation, with every place the paper is underspecified logged in
 | 6 | Failure experiments + write-up | not started |
 
 The full plan is in [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md).
+
+**Phase 0 result.** The static TimesFM baseline reproduces the paper's "Orig." ROC AUC to
+three decimals on 13 of the 18 series that map unambiguously to TSB-UAD v2 files
+(MAE 0.002, Pearson r 1.00). Getting there pinned down three things the paper leaves
+unstated: how its shortened series names map to files (D-11), how the IQR band and the
+anomaly score are built (D-03, D-13, D-14), and that hold-out windows sit on a fixed
+stream-style grid rather than starting at the split (D-18).
 
 ## Phase 0 quickstart (Windows, NVIDIA GPU)
 
@@ -53,10 +60,15 @@ cd E:\JobHuntClaude\calm-flink
 .\scripts\phase0.ps1
 ```
 
+Or double-click `scripts\run-phase0.cmd`: it needs no conda, builds a repo-local `.venv`
+(Python 3.11 via `uv`) if conda isn't installed, installs everything, runs Phase 0 and logs
+to `runs\logs\phase0-latest.log`.
+
 That downloads TSB-UAD-Public-v2 (into `data\`, gitignored), checks the
 paper's named series are present, applies the paper's selection criteria,
 runs static TimesFM over the 21 series the paper reports numbers for, and
-writes `runs\baseline\compare.md`: our "Orig." AUC beside the paper's.
+writes `runs\baseline\compare.md`: our "Orig." AUC beside the paper's. A second run
+downloads nothing and skips selection.
 
 Smoke test without a GPU or TimesFM (naive forecaster, same pipeline):
 

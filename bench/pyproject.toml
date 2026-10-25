@@ -6,7 +6,6 @@ build-backend = "setuptools.build_meta"
 name = "calm-bench"
 version = "0.1.0"
 description = "Benchmark harness for the CALM-on-Flink replication (arXiv 2508.21273)"
-readme = "../README.md"
 requires-python = ">=3.10,<3.12"   # timesfm 1.3.0 (TimesFM 1.0 support) needs < 3.12
 dependencies = [
   "numpy>=1.26",

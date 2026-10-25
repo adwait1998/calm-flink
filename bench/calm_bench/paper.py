@@ -48,22 +48,77 @@ SENSITIVITY_BEST_HORIZON_AUC = 0.6392
 WSD94_SANITY_RANGE = (0.45, 0.65)
 
 
-def core_set() -> list[str]:
-    """The 21 series the paper publishes an "Orig." AUC for."""
+# Table 2 names are shortened forms of TSB-UAD v2 file names (D-11). Resolved 2026-10-25
+# against the release's index. Names not listed here match a file name exactly.
+ALIASES: dict[str, str] = {
+    "9.374_col_3": "9_3_500000_74.test_col_3",          # Exathlon app 9, trace 3, id 74
+    "9.374_col_1": "9_3_500000_74.test_col_1",
+    "8.373_col_2": "8_3_200000_73.test_col_2",
+    "6.165_col_5": "6_1_500000_65.test_col_5",
+    "proc3-10_col_6": "processed_test_machine-3-10_col_6",   # SMD
+    "proc2-7_col_34": "processed_test_machine-2-7_col_34",
+    "KPI-e0747cad": "KPI-e0747cad-8dc8-38a9-a9ab-855b61f5551d",   # IOPS
+    "SWaT_col_58": "processed_SWaT_A4_A5_Jul_2019_SWaT_dataset_Jul_19_col_58",
+    "SWaT_col_60": "processed_SWaT_A4_A5_Jul_2019_SWaT_dataset_Jul_19_col_60",
+    # These three fit several files. Resolved after the scoring was fixed on the 18
+    # unambiguous series: the chosen file reproduces the paper's "Orig." AUC, the others don't
+    # (D-11). Rejected candidates are listed in REJECTED_CANDIDATES.
+    "stock0.25_5": "stock_pointg_20000_0.25_5",       # 0.607 = paper; 10000 variant 0.500
+    "stock0.15_2": "stock_pointg_20000_0.15_2",       # 0.879 = paper; 10000 variant 0.632
+    "NAB_data4": "NAB_data_KnownCause_4",             # 0.502 vs 0.503; Traffic 0.581, tweets 0.478
+}
+REJECTED_CANDIDATES: dict[str, list[str]] = {
+    "stock0.25_5": ["stock_pointg_10000_0.25_5"],
+    "stock0.15_2": ["stock_pointg_10000_0.15_2"],
+    "NAB_data4": ["NAB_data_Traffic_4", "NAB_data_tweets_4",
+                  # these four fail the paper's selection criteria (no test anomalies)
+                  "NAB_data_CloudWatch_4", "NAB_data_Exchange_4", "NAB_data_art0_4",
+                  "NAB_data_art1_4"],
+}
+# Paper names that still fit several files (none since 2026-10-25). Every candidate is run and
+# none is used to choose the scoring variant.
+AMBIGUOUS: dict[str, list[str]] = {}
+_REVERSE = {f: p for p, f in ALIASES.items()}
+_REVERSE.update({f: p for p, fs in AMBIGUOUS.items() for f in fs})
+
+
+def paper_names() -> list[str]:
+    """The 21 series the paper publishes an "Orig." AUC for, as the paper names them."""
     return [*TABLE2, SENSITIVITY_DATASET]
 
 
+def core_set() -> list[str]:
+    """File names to run for the paper's 21 series; ambiguous names expand to all candidates."""
+    out: list[str] = []
+    for n in paper_names():
+        out += AMBIGUOUS.get(n, [ALIASES.get(n, n)])
+    return out
+
+
+def paper_name(name: str) -> str | None:
+    """Paper name for a file name (or a paper name passed through); None if not in the paper."""
+    if name in TABLE2 or name == SENSITIVITY_DATASET:
+        return name
+    return _REVERSE.get(name)
+
+
+def is_ambiguous(name: str) -> bool:
+    return name in AMBIGUOUS or any(name in fs for fs in AMBIGUOUS.values())
+
+
 def orig_auc(name: str) -> float | None:
-    if name in TABLE2:
-        return TABLE2[name][0]
-    if name == SENSITIVITY_DATASET:
+    n = paper_name(name)
+    if n in TABLE2:
+        return TABLE2[n][0]
+    if n == SENSITIVITY_DATASET:
         return SENSITIVITY_ORIG_AUC
     return None
 
 
 def tuned_auc(name: str) -> float | None:
-    if name in TABLE2:
-        return TABLE2[name][1]
-    if name == SENSITIVITY_DATASET:
+    n = paper_name(name)
+    if n in TABLE2:
+        return TABLE2[n][1]
+    if n == SENSITIVITY_DATASET:
         return SENSITIVITY_EPOCH1_AUC
     return None

@@ -18,25 +18,36 @@ def _baseline_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--context-len", type=int, default=512)
     p.add_argument("--horizon", type=int, default=paper.DEFAULT_HORIZON)
     p.add_argument("--stride", type=int)
+    p.add_argument("--align", choices=("grid", "split"), default="grid",
+                   help="window alignment (D-18, default grid)")
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--limit", type=int, help="only the first N series of the set")
     p.add_argument("--out", type=Path, help="run directory (default: runs/baseline[-naive])")
     p.add_argument("--resume", action="store_true", help="skip series that already have results")
 
 
-def _run_baseline(a) -> Path:
-    from .baseline import BaselineConfig, run
-    from .datasets import resolve_set
+def _make_forecaster(a):
     from .timesfm_wrapper import make_forecaster
 
-    names = resolve_set(a.set)[: a.limit] if a.limit else resolve_set(a.set)
-    cfg = BaselineConfig(context_len=a.context_len, horizon=a.horizon, stride=a.stride)
     kw = {"context_len": a.context_len, "horizon_len": max(a.horizon, 128)}
     if a.forecaster == "timesfm":
         kw.update(device=a.device, batch_size=a.batch_size, checkpoint_path=a.checkpoint)
-    fc = make_forecaster(a.forecaster, **kw)
-    out = a.out or runs_dir() / ("baseline" if a.forecaster == "timesfm" else "baseline-naive")
-    print(f"{len(names)} series -> {out}  (forecaster={a.forecaster})")
+    return make_forecaster(a.forecaster, **kw)
+
+
+def _run_baseline(a, align: str = "grid", fc=None) -> Path:
+    from .baseline import BaselineConfig, run
+    from .datasets import resolve_set
+
+    names = resolve_set(a.set)[: a.limit] if a.limit else resolve_set(a.set)
+    cfg = BaselineConfig(context_len=a.context_len, horizon=a.horizon, stride=a.stride,
+                         align=align)
+    fc = fc or _make_forecaster(a)
+    default = "baseline" if a.forecaster == "timesfm" else "baseline-naive"
+    if align != "grid":
+        default += f"-{align}"
+    out = a.out or runs_dir() / default
+    print(f"{len(names)} series -> {out}  (forecaster={a.forecaster}, align={align})")
     run(names, fc, cfg, out, resume=a.resume)
     return out
 
@@ -62,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skip-download", action="store_true")
     p.add_argument("--allow-missing", action="store_true",
                    help="continue even if paper-named series are missing")
+    p.add_argument("--reselect", action="store_true",
+                   help="re-run selection even if data/selected_datasets.json exists")
     a = ap.parse_args(argv)
 
     from . import datasets
@@ -76,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "select":
         datasets.select_datasets(frac=a.frac, min_groups=a.min_groups)
     elif a.cmd == "baseline":
-        _run_baseline(a)
+        _run_baseline(a, a.align)
     elif a.cmd == "compare":
         print(compare(a.run or runs_dir() / "baseline"))
     elif a.cmd == "phase0":
@@ -88,8 +101,10 @@ def main(argv: list[str] | None = None) -> int:
         if rc and not a.allow_missing:
             print("Stopping: fix the dataset mapping (D-11) or rerun with --allow-missing.")
             return rc
-        datasets.select_datasets()
-        out = _run_baseline(a)
+        if a.reselect or not (data_dir() / "selected_datasets.json").exists():
+            datasets.select_datasets()
+        fc = _make_forecaster(a)
+        out = _run_baseline(a, a.align, fc)
         print()
         print(compare(out))
     return 0
@@ -97,9 +112,10 @@ def main(argv: list[str] | None = None) -> int:
 
 def _report_missing(missing: dict[str, list[str]]) -> int:
     if not missing:
-        print(f"All {len(paper.core_set())} paper-named series found.")
+        print(f"All {len(paper.paper_names())} paper-named series found "
+              f"({len(paper.core_set())} files incl. ambiguous candidates).")
         return 0
-    print(f"{len(missing)} paper-named series not found:")
+    print(f"{len(missing)} paper-named series (or candidates) not found:")
     for name, near in missing.items():
         print(f"  {name}: closest index names {near or '(none)'}")
     return 2

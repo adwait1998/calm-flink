@@ -14,6 +14,7 @@ from conftest import write_out
     ("9.374_col_3.csv", "9.374_col_3"),
     ("KPI-e0747cad.txt", "KPI-e0747cad"),
     ("WSD_94.OUT", "WSD_94"),
+    ("9_3_500000_74.test_col_3.csv", "9_3_500000_74.test_col_3"),
 ])
 def test_series_name(fname, expected):
     assert D.series_name(fname) == expected
@@ -51,9 +52,10 @@ def test_nan_fill(tmp_path):
 
 def test_index_and_dotted_names(data_env):
     index = D.build_index()
-    assert set(index) == {"WSD_94", "WSD_37", "stock0.25_5", "9.374_col_3", "README"}
-    s = D.load_series("stock0.25_5", index)        # dotted name resolved via the index
-    assert s.name == "stock0.25_5" and len(s) == 2000
+    assert set(index) == {"WSD_94", "WSD_37", "stock_pointg_10000_0.25_5",
+                          "9_3_500000_74.test_col_3", "README"}
+    s = D.load_series("stock_pointg_10000_0.25_5", index)   # dotted name resolved via the index
+    assert s.name == "stock_pointg_10000_0.25_5" and len(s) == 2000
     meta = json.loads((data_env / "index.json").read_text())
     assert all(not v.startswith("/") and ":" not in v for v in meta["series"].values())  # relative
 
@@ -68,30 +70,43 @@ def test_index_records_duplicates(data_env):
 def test_selection_criteria(data_env):
     D.build_index()
     selected = D.select_datasets()
-    assert sorted(d["name"] for d in selected) == ["9.374_col_3", "WSD_94"]
+    assert sorted(d["name"] for d in selected) == ["9_3_500000_74.test_col_3", "WSD_94"]
     meta = json.loads((data_env / "selected_datasets.json").read_text())
     assert "README" in meta["unreadable"]
     assert meta["paper_named_status"]["WSD_37"] == "fails"        # single group
-    assert meta["paper_named_status"]["stock0.25_5"] == "fails"   # no test anomalies
+    assert "stock_pointg_10000_0.25_5" not in meta["paper_named_status"]   # rejected candidate
     assert meta["paper_named_status"]["WSD_94"] == "passes"
-    assert meta["paper_named_status"]["NAB_data4"] == "missing"
+    assert meta["paper_named_status"]["NAB_data_KnownCause_4"] == "missing"
     assert (data_env / "catalog.csv").exists()
 
 
 def test_check_paper_suggests(data_env):
-    write_out(data_env / "raw" / "x" / "001_WSD_id_79_ABC.csv", [1.0, 2.0], [0, 1])
     D.build_index()
     missing = D.check_paper()
-    assert "WSD_94" not in missing and "9.374_col_3" not in missing
-    assert len(missing) == len(paper.core_set()) - 4
-    assert any("WSD" in m for m in missing["WSD_79"]) or missing["WSD_79"] == []
+    assert "WSD_94" not in missing and "WSD_37" not in missing
+    assert not any(k.startswith("9.374_col_3") for k in missing)      # alias resolved
+    assert "stock0.25_5 -> stock_pointg_20000_0.25_5" in missing      # fake release has the 10000 one
+    assert "WSD_183" in missing and any("WSD" in m for m in missing["WSD_183"])
+
+
+def test_paper_name_mapping():
+    assert len(paper.paper_names()) == 21
+    core = paper.core_set()
+    assert len(core) == 21 and len(set(core)) == 21
+    assert paper.paper_name("9_3_500000_74.test_col_3") == "9.374_col_3"
+    assert paper.orig_auc("9_3_500000_74.test_col_3") == 0.499
+    assert paper.orig_auc("NAB_data_KnownCause_4") == 0.503
+    assert paper.orig_auc("NAB_data_Traffic_4") is None              # rejected candidate
+    assert paper.paper_name("stock_pointg_20000_0.15_2") == "stock0.15_2"
+    assert not paper.is_ambiguous("NAB_data_KnownCause_4") and not paper.AMBIGUOUS
+    assert paper.orig_auc("WSD_94") == 0.5436 and paper.orig_auc("nope") is None
 
 
 def test_resolve_set(data_env):
     assert D.resolve_set("core") == paper.core_set()
-    assert len(D.resolve_set("core")) == 21
     assert D.resolve_set(" a, b ,") == ["a", "b"]
     D.build_index(); D.select_datasets()
-    assert D.resolve_set("selected") == ["9.374_col_3", "WSD_94"]
+    assert D.resolve_set("selected") == ["9_3_500000_74.test_col_3", "WSD_94"]
     ext = D.resolve_set("extended")
-    assert ext[:21] == paper.core_set() and ext == D.resolve_set("extended")   # deterministic
+    n = len(paper.core_set())
+    assert ext[:n] == paper.core_set() and ext == D.resolve_set("extended")   # deterministic

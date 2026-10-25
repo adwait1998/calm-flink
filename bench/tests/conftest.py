@@ -41,11 +41,11 @@ def data_env(tmp_path, monkeypatch):
 
     # fails criterion 2: anomalies only in the first 80%
     lab2 = np.zeros(n, dtype=int); lab2[100:103] = 1; lab2[900:903] = 1
-    write_out(raw / "Stock" / "stock0.25_5.out", v, lab2)
+    write_out(raw / "Stock" / "stock_pointg_10000_0.25_5.csv", v, lab2)
 
     # header CSV + dotted name; passes
     lab3 = np.zeros(n, dtype=int); lab3[500:502] = 1; lab3[1900:1905] = 1
-    write_out(raw / "Other" / "9.374_col_3.csv", v, lab3, header="Data,Label")
+    write_out(raw / "Exathlon" / "9_3_500000_74.test_col_3.csv", v, lab3, header="Data,Label")
 
     # not a series
     (raw / "README.txt").write_text("TSB-UAD v2 release notes\n", encoding="utf-8")

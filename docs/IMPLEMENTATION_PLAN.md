@@ -23,8 +23,15 @@ phase until the current one's criteria pass.
 - **Phase 0 gate widened.** Instead of checking WSD_94 alone, Phase 0 runs the 21 series
   the paper publishes "Orig." AUC for (Table 2 + WSD_94) and compares six scoring variants
   against them (`calm_bench compare`). This picks the scoring definition with evidence.
-- **Host.** Windows laptop with NVIDIA GPU; repo at `E:\JobHuntClaude\calm-flink`.
-  Phase 0 runs natively in a conda env. Phases 1+ need Docker (Docker Desktop + WSL2).
+- **Host.** Windows laptop, RTX 3050 Ti Laptop GPU with **4 GB VRAM**; repo at
+  `E:\JobHuntClaude\calm-flink`. Phase 0 runs natively in a repo-local `.venv`
+  (`scripts\run-phase0.cmd`). Phases 1+ need Docker (Docker Desktop + WSL2). The plan's
+  "≥6 GB VRAM" assumption does not hold: Phase 3 fine-tuning needs a memory plan (small
+  batch + gradient checkpointing, LoRA, or CPU), recorded as a deviation when chosen.
+- **Phase 0 done (2026-10-25).** Static baseline matches the paper's "Orig." AUC to three
+  decimals on 13 of 18 unambiguous series (MAE 0.002). New deviation **D-18**: hold-out
+  windows are grid-aligned (every 128 points from t=0), not started at the split. Phase 1's
+  acceptance check ("pipeline AUC equals Phase 0") compares against `runs/baseline`.
 
 ---
 

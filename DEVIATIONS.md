@@ -41,6 +41,9 @@ references are to that version.
 - **Why:** Monotone in "how far outside the band", scale-free across series.
 - **Effect:** Probably the single largest source of numeric mismatch. See D-14
   for how Phase 0 checks it against the paper.
+- **2026-10-25 (Phase 0):** Confirmed. With grid windows (D-18) this score reproduces
+  the paper's "Orig." AUC to three decimals on 13 of the 18 unambiguous series; the
+  binary-flag score matches on only 5.
 
 ## D-04 — Judge context and delayed-judgment timer (Phase 2)
 - **Paper:** Configurable surrounding window; the worked example shows 25
@@ -90,8 +93,24 @@ references are to that version.
   TSB-UAD README: 29 datasets, 3,427 series). Each series is one "dataset" in
   the paper's naming (e.g. `WSD_94`); our name for a series is its file name
   without the extension.
-- **Status:** Open until `calm_bench check-paper` runs on the real files. If
-  the paper's names don't match file stems, record the mapping here.
+- **2026-10-25 (Phase 0): resolved.** The release indexes 3,427 series. 9 paper
+  names match file names exactly; 12 are shortened. The mapping lives in
+  `bench/calm_bench/paper.py` (`ALIASES`):
+
+  | Paper name | File | How resolved |
+  |---|---|---|
+  | 9.374_col_3, 9.374_col_1 | `9_3_500000_74.test_col_3`, `..._col_1` (Exathlon) | unique: app 9, trace 3, id 74 |
+  | 8.373_col_2 | `8_3_200000_73.test_col_2` | unique |
+  | 6.165_col_5 | `6_1_500000_65.test_col_5` | unique |
+  | proc3-10_col_6, proc2-7_col_34 | `processed_test_machine-3-10_col_6`, `processed_test_machine-2-7_col_34` (SMD) | unique |
+  | KPI-e0747cad | `KPI-e0747cad-8dc8-38a9-a9ab-855b61f5551d` (IOPS) | unique prefix |
+  | SWaT_col_58, SWaT_col_60 | `processed_SWaT_A4_A5_Jul_2019_SWaT_dataset_Jul_19_col_58`, `..._col_60` | unique |
+  | stock0.25_5 | `stock_pointg_20000_0.25_5` | 2 candidates; AUC match (0.607 = paper; the 10000 file gives 0.500) |
+  | stock0.15_2 | `stock_pointg_20000_0.15_2` | 2 candidates; AUC match (0.879 = paper; 10000 gives 0.632) |
+  | NAB_data4 | `NAB_data_KnownCause_4` | 7 candidates; 4 fail the paper's own criteria; of the rest KnownCause gives 0.502 (paper 0.503), Traffic 0.581, tweets 0.478 |
+
+  The three AUC-matched names were assigned only after the scoring variant had been
+  chosen on the 18 unambiguous series (D-14), so they did not influence that choice.
 
 ## D-12 — End of stream (Phase 1)
 - **Chosen:** A `run.control` `end_of_stream` event advances the watermark to
@@ -107,6 +126,8 @@ references are to that version.
   Q3 = q80) and `inner` (Q1 = q30, Q3 = q70) for comparison.
 - **Why:** The only reading that uses all four named quantiles and yields
   quartiles.
+- **2026-10-25 (Phase 0):** Confirmed. `interp` matches the paper on 13 of 18
+  series; `outer` on 2; `inner` on 0.
 
 ## D-14 — Choosing the scoring variant with the paper's own numbers
 - **Paper:** Reports "Orig." ROC AUC for 20 named series (Table 2) and WSD_94
@@ -118,7 +139,11 @@ references are to that version.
 - **Why:** The static baseline has no LLM, no fine-tuning and no streaming, so
   it isolates the scoring definition. Several paper values sit at or near
   0.500, which is what an all-zero or mostly-binary score produces.
-- **Status:** Open until the Phase 0 run.
+- **2026-10-25 (Phase 0): resolved.** `interp_continuous` with grid windows (D-18).
+  On the 18 unambiguous series: 13 match the paper to three decimals, MAE 0.002,
+  Pearson r 1.00, all 18 within ±0.05. WSD_94: 0.5435 vs the paper's 0.5436. The
+  largest remaining gap is SWaT_col_58 (0.498 vs 0.512). Run:
+  `runs/baseline` (summary committed as `docs/phase0-results.md`).
 
 ## D-15 — Narrowing to 33 datasets
 - **Paper:** Two criteria: multiple labeled anomaly groups, and anomalies in
@@ -128,7 +153,11 @@ references are to that version.
   release, the paper's extra filter is unknown. Benchmark sets:
   `core` = the 20 Table 2 series + WSD_94; `extended` = core plus a seeded
   random sample (seed 42) of passing series up to 33 in total.
-- **Status:** Open until `calm_bench select` reports the passing count.
+- **2026-10-25 (Phase 0):** 1,708 of 3,427 series pass both criteria, so the paper
+  narrowed to 33 with a filter it does not describe. All 18 unambiguous paper series
+  pass our implementation of the criteria (a check that it matches theirs). Decision
+  stands: benchmark on `core` (the 21 paper series) and `extended` (core + seeded
+  sample to 33).
 
 ## D-16 — TimesFM call settings
 - **Paper:** Not stated.
@@ -137,7 +166,25 @@ references are to that version.
   median as the point forecast. Quantile crossings in TimesFM's experimental
   quantile head are repaired by sorting across quantiles; the count is
   recorded in each run manifest.
+- **2026-10-25 (Phase 0):** 11,989 crossings repaired across the 29 series run. The
+  near-exact match to the paper suggests either they did the same or crossings rarely
+  touch q20/q30/q70/q80.
 
 ## D-17 — Timestamps
 - **Paper:** Event-time streaming over timestamped points.
 - **Chosen:** TSB-UAD files carry no timestamps; `ts = index`, `interval = 1`.
+
+## D-18 — Window alignment on the hold-out
+- **Paper:** Windows come from a stream processor: a watermark-driven timer emits a
+  window every stride (§3.2). How hold-out points are assigned to windows for scoring
+  is not stated.
+- **Chosen:** Grid alignment. Windows sit on a fixed grid of `stride` (128) from the
+  start of the series; each forecasts from the 512 points before its start. The first
+  hold-out window may start before the 80% split; only its points at or after the split
+  are scored.
+- **Why:** It is what a streaming pipeline produces, and it reproduces the paper.
+  Phase 0 first started windows at the split point: 3 of 18 exact matches, MAE 0.034,
+  and the exact matches were precisely the series whose split is a multiple of 128 (where
+  the two alignments coincide). Switching to grid gave 13 of 18 exact, MAE 0.002.
+- **Effect:** Phase 1's Flink windows are grid-aligned by construction, so its
+  "matches Phase 0 exactly" acceptance check compares like with like.

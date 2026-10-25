@@ -26,6 +26,9 @@ from .series import Series
 from .split import split_index
 
 
+ALIGNMENTS = ("split", "grid")
+
+
 @dataclass
 class BaselineConfig:
     context_len: int = 512          # D-02
@@ -33,6 +36,7 @@ class BaselineConfig:
     stride: int | None = None       # None -> horizon (D-02)
     frac: float = paper.SPLIT_FRAC
     freq: int = 0                   # D-16
+    align: str = "grid"             # D-18: "grid" (stream-style windows) | "split"
     chunk: int = 1024               # contexts per forecast call
 
     def __post_init__(self) -> None:
@@ -40,19 +44,32 @@ class BaselineConfig:
             self.stride = self.horizon
         if not 0 < self.stride <= self.horizon:
             raise ValueError("need 0 < stride <= horizon")
+        if self.align not in ALIGNMENTS:
+            raise ValueError(f"align must be one of {ALIGNMENTS}")
 
 
-def scoring_windows(n: int, split: int, stride: int) -> list[tuple[int, int]]:
-    """Scoring windows over the hold-out [split, n). Window i forecasts from the context
-    ending at its start and keeps its first `stride` points, so each test index is scored
-    exactly once."""
-    return [(s, min(s + stride, n)) for s in range(split, n, stride)]
+def scoring_windows(n: int, split: int, stride: int, align: str = "grid") -> list[tuple[int, int]]:
+    """Windows (start, end) covering the hold-out [split, n). Each forecasts from the context
+    ending at its start and keeps its first `stride` points, so every test index is scored
+    exactly once.
+
+    split: the first window starts at the split point.
+    grid:  windows sit on a fixed grid of `stride` from t = 0, as a stream processor emitting a
+           window every `stride` points would place them (D-18). The first window may start
+           before the split; only its points at or after the split are scored.
+    """
+    if split >= n:
+        return []
+    start = split if align == "split" else (split // stride) * stride
+    return [(s, min(s + stride, n)) for s in range(start, n, stride)]
 
 
 def forecast_test_portion(values: np.ndarray, split: int, forecaster,
                           cfg: BaselineConfig) -> dict[str, np.ndarray]:
     n = len(values)
-    wins = scoring_windows(n, split, cfg.stride)
+    wins = scoring_windows(n, split, cfg.stride, cfg.align)
+    if wins and wins[0][0] == 0:
+        raise ValueError("first scoring window starts at t=0 and has no context")
     out: dict[str, np.ndarray] = {}
     for c0 in range(0, len(wins), cfg.chunk):
         batch = wins[c0:c0 + cfg.chunk]
@@ -61,7 +78,8 @@ def forecast_test_portion(values: np.ndarray, split: int, forecaster,
         for key, arr in fc.items():
             dst = out.setdefault(key, np.full(n - split, np.nan))
             for i, (s, e) in enumerate(batch):
-                dst[s - split:e - split] = arr[i, :e - s]
+                lo = max(s, split)            # grid: the first window may start before the split
+                dst[lo - split:e - split] = arr[i, lo - s:e - s]
     for key, arr in out.items():
         if np.isnan(arr).any():
             raise RuntimeError(f"forecast {key} left {int(np.isnan(arr).sum())} test points unscored")
@@ -83,9 +101,12 @@ def run_series(series: Series, forecaster, cfg: BaselineConfig) -> tuple[dict, d
         "split": k,
         "n_test": len(actual),
         "test_anomaly_points": int(labels.sum()),
-        "n_windows": len(scoring_windows(len(series), k, cfg.stride)),
+        "n_windows": len(scoring_windows(len(series), k, cfg.stride, cfg.align)),
+        "align": cfg.align,
         "nan_filled": series.nan_filled,
         "orig_auc": variants[DEFAULT_VARIANT],
+        "paper_name": paper.paper_name(series.name),
+        "ambiguous": paper.is_ambiguous(series.name),
         "paper_orig": paper.orig_auc(series.name),
         "variants": variants,
         "seconds": round(time.perf_counter() - t0, 3),
@@ -108,8 +129,8 @@ def _git_sha() -> str | None:
 def _write_summary(rows: list[dict], path: Path) -> None:
     flag_cols = [c for c in (rows[0]["variants"] if rows and "variants" in rows[0] else {})
                  if c.endswith("flag_rate")]
-    cols = ["dataset", "status", "length", "n_test", "test_anomaly_points", "orig_auc",
-            "paper_orig", *VARIANTS, *flag_cols, "seconds"]
+    cols = ["dataset", "paper_name", "ambiguous", "status", "length", "n_test",
+            "test_anomaly_points", "orig_auc", "paper_orig", *VARIANTS, *flag_cols, "seconds"]
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
