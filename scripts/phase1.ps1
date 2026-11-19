@@ -1,0 +1,167 @@
+# Phase 1 end to end (see docs/IMPLEMENTATION_PLAN.md section 5). Launched by phase1.cmd.
+# Steps: docker check -> build jar (Maven in Docker) -> compose up -> topics -> python deps
+#        -> model server (native, GPU) -> submit Flink job -> replay -> score -> cancel job
+param(
+    [string]$Set = "WSD_94,101-freeway-traffic,9_3_500000_74.test_col_3",
+    [string]$RunId = "",
+    [double]$LateFraction = 0.0,
+    [int]$MaxLateness = 10,
+    [switch]$SkipBuild,
+    [switch]$SkipTests,
+    [switch]$KeepModelServer
+)
+$ErrorActionPreference = "Continue"
+$repo = Split-Path -Parent $PSScriptRoot
+Set-Location $repo
+$logDir = Join-Path $repo "runs\logs"
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$log = Join-Path $logDir "phase1-latest.log"
+$status = Join-Path $logDir "phase1-status.txt"
+Set-Content -Path $log -Value "" -Encoding UTF8
+Set-Content -Path $status -Value "RUNNING $(Get-Date -Format s)" -Encoding UTF8
+if (-not $RunId) { $RunId = "p1-" + (Get-Date -Format "yyyyMMdd-HHmmss") }
+
+function Log([string]$msg) {
+    $line = "[$(Get-Date -Format HH:mm:ss)] $msg"
+    Write-Host $line
+    Add-Content -Path $log -Value $line -Encoding UTF8
+}
+function Run([string]$exe, [string[]]$argv) {
+    Log ("> " + $exe + " " + ($argv -join " "))
+    & $exe @argv 2>&1 | ForEach-Object {
+        $s = "$_"
+        Write-Host $s
+        Add-Content -Path $log -Value $s -Encoding UTF8
+    }
+    return $LASTEXITCODE
+}
+function Capture([string]$exe, [string[]]$argv) {
+    $out = & $exe @argv 2>&1 | ForEach-Object { "$_" }
+    $out | ForEach-Object { Add-Content -Path $log -Value $_ -Encoding UTF8 }
+    return ($out -join "`n")
+}
+function Fail([string]$step) {
+    Log "FAILED: $step"
+    Set-Content -Path $status -Value "FAILED $step $(Get-Date -Format s)" -Encoding UTF8
+    if ($script:modelProc -and -not $KeepModelServer) { Stop-Process -Id $script:modelProc.Id -Force -ErrorAction SilentlyContinue }
+    exit 1
+}
+function Wait-Until([string]$what, [scriptblock]$cond, [int]$seconds) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline) {
+        if (& $cond) { Log "${what}: ready"; return $true }
+        Start-Sleep -Seconds 3
+    }
+    Log "${what}: not ready after ${seconds}s"
+    return $false
+}
+function Http-Ok([string]$url) {
+    try { $r = Invoke-WebRequest -UseBasicParsing -Uri $url -TimeoutSec 5; return $r.StatusCode -eq 200 } catch { return $false }
+}
+
+Log "run id: $RunId   set: $Set   late fraction: $LateFraction"
+$py = Join-Path $repo ".venv\Scripts\python.exe"
+$uv = Join-Path $repo ".tools\Scripts\uv.exe"
+if (-not (Test-Path $py)) { Fail "python-env-missing (run scripts\run-phase0.cmd once first)" }
+$env:PYTHONUNBUFFERED = "1"; $env:PYTHONUTF8 = "1"; $env:HF_HUB_DISABLE_PROGRESS_BARS = "1"; $env:UV_NO_PROGRESS = "1"
+
+# --- 1. Docker
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+    $dd = "$env:ProgramFiles\Docker\Docker\resources\bin"
+    if (Test-Path $dd) { $env:PATH = "$dd;" + $env:PATH } else { Fail "docker-not-installed" }
+}
+docker info *> $null
+if ($LASTEXITCODE -ne 0) {
+    $exe = "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
+    if (Test-Path $exe) { Log "starting Docker Desktop"; Start-Process $exe }
+    if (-not (Wait-Until "docker engine" { docker info *> $null; $LASTEXITCODE -eq 0 } 240)) { Fail "docker-engine-not-running" }
+}
+Run "docker" @("version", "--format", "client {{.Client.Version}} / server {{.Server.Version}}") | Out-Null
+
+# --- 2. Build the Flink job (Maven runs inside Docker; no JDK needed on Windows)
+$jar = Join-Path $repo "flink\target\calm-job.jar"
+if (-not $SkipBuild -or -not (Test-Path $jar)) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $repo ".m2") | Out-Null
+    $goal = if ($SkipTests) { @("-B", "-ntp", "-DskipTests", "package") } else { @("-B", "-ntp", "verify") }
+    $rc = Run "docker" (@("run", "--rm", "-v", "${repo}\flink:/src", "-v", "${repo}\.m2:/root/.m2",
+                          "-w", "/src", "maven:3.9-eclipse-temurin-17", "mvn") + $goal)
+    if ($rc -ne 0 -or -not (Test-Path $jar)) { Fail "flink-build" }
+}
+Log ("jar: " + (Get-Item $jar).Length + " bytes")
+
+# --- 3. Stack
+$rc = Run "docker" @("compose", "up", "-d", "--wait")
+if ($rc -ne 0) { Fail "compose-up" }
+if (-not (Wait-Until "flink rest" { Http-Ok "http://localhost:8081/overview" } 120)) { Fail "flink-rest" }
+
+# --- 4. Topics (idempotent)
+foreach ($t in @(@("ts.raw", 4), @("anomaly.scores", 4), @("ts.late", 1), @("forecast.failed", 1), @("run.control", 1))) {
+    $o = Capture "docker" @("compose", "exec", "-T", "redpanda", "rpk", "topic", "create", $t[0], "-p", "$($t[1])", "-r", "1",
+                            "-c", "retention.ms=604800000")
+    Log "topic $($t[0]): $(if ($o -match 'OK|already exists|TOPIC_ALREADY_EXISTS') { 'ok' } else { $o })"
+}
+
+# --- 5. Python deps for streaming + model server
+& $py -c "import confluent_kafka, calm_model_server, fastapi" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    $rc = Run $uv @("pip", "install", "-p", $py, "-e", "$repo\bench[timesfm,dev,stream]", "-e", "$repo\model-server[dev]")
+    if ($rc -ne 0) { Fail "python-deps" }
+}
+
+# --- 6. Model server on the host GPU (127.0.0.1 only: no firewall prompt; Docker Desktop
+#        forwards host.docker.internal to the host's loopback)
+$script:modelProc = $null
+if (-not (Http-Ok "http://127.0.0.1:8000/health")) {
+    $env:CALM_HOST = "127.0.0.1"; $env:CALM_PORT = "8000"
+    & $py -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" 2>$null
+    $env:CALM_DEVICE = if ($LASTEXITCODE -eq 0) { "cuda" } else { "cpu" }
+    $msOut = Join-Path $logDir "model-server.log"; $msErr = Join-Path $logDir "model-server.err.log"
+    Log "starting model server on $env:CALM_DEVICE (logs: $msOut)"
+    $script:modelProc = Start-Process -FilePath $py -ArgumentList @("-m", "calm_model_server.app") -PassThru `
+        -NoNewWindow -RedirectStandardOutput $msOut -RedirectStandardError $msErr
+    if (-not (Wait-Until "model server" { Http-Ok "http://127.0.0.1:8000/health" } 300)) {
+        Get-Content $msErr -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Log "  $_" }
+        Fail "model-server"
+    }
+}
+Log ("model server: " + (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8000/health).Content)
+# Can a container reach it?
+# No double quotes inside: Windows PowerShell 5.1 mangles them when calling native programs.
+$probeCmd = 'exec 3<>/dev/tcp/host.docker.internal/8000 && printf ''GET /health HTTP/1.0\r\nHost: h\r\n\r\n'' >&3 && timeout 5 cat <&3'
+$probe = Capture "docker" @("compose", "exec", "-T", "jobmanager", "bash", "-c", $probeCmd)
+if ($probe -notmatch '"status":"ok"') { Log "container -> host model server probe: $probe"; Fail "model-server-unreachable-from-docker" }
+Log "containers reach the model server"
+
+# --- 7. Submit the job
+$startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - 60000
+$sub = Capture "docker" @("compose", "exec", "-T", "jobmanager", "flink", "run", "-d", "/opt/calm-jobs/calm-job.jar",
+                          "--run-id", $RunId, "--bootstrap", "redpanda:9092",
+                          "--model-server", "http://host.docker.internal:8000", "--start-ms", "$startMs")
+if ($sub -notmatch "JobID ([0-9a-f]{32})") { Fail "job-submit" }
+$jobId = $Matches[1]
+Log "job $jobId submitted"
+if (-not (Wait-Until "job running" {
+        try { (Invoke-RestMethod "http://localhost:8081/jobs/$jobId").state -eq "RUNNING" } catch { $false } } 120)) { Fail "job-not-running" }
+Start-Sleep -Seconds 5   # let the Kafka source finish partition discovery
+
+# --- 8. Replay + score
+$rc = Run $py @("-m", "calm_bench", "replay", "--set", $Set, "--run-id", $RunId,
+                "--max-lateness", "$MaxLateness", "--late-fraction", "$LateFraction")
+if ($rc -ne 0) { Fail "replay" }
+$rc = Run $py @("-m", "calm_bench", "pipeline-auc", "--set", $Set, "--run-id", $RunId)
+$scoreRc = $rc
+
+# --- 9. Job metrics snapshot + cancel
+try {
+    $vs = (Invoke-RestMethod "http://localhost:8081/jobs/$jobId").vertices | ForEach-Object { "$($_.name): in=$($_.metrics.'read-records') out=$($_.metrics.'write-records')" }
+    $vs | ForEach-Object { Log "  vertex $_" }
+} catch { Log "could not read job vertices" }
+$exc = $null
+try { $exc = (Invoke-RestMethod "http://localhost:8081/jobs/$jobId/exceptions")."root-exception" } catch { }
+if ($exc) { Log "job root exception: $exc" }
+Run "docker" @("compose", "exec", "-T", "jobmanager", "flink", "cancel", $jobId) | Out-Null
+if ($script:modelProc -and -not $KeepModelServer) { Stop-Process -Id $script:modelProc.Id -Force -ErrorAction SilentlyContinue; Log "model server stopped" }
+
+Log "phase1 pipeline-auc exit code: $scoreRc (0 = every series exact or near)"
+Set-Content -Path $status -Value "DONE rc=$scoreRc run=$RunId $(Get-Date -Format s)" -Encoding UTF8
+exit $scoreRc

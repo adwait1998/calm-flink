@@ -188,3 +188,42 @@ references are to that version.
   the two alignments coincide). Switching to grid gave 13 of 18 exact, MAE 0.002.
 - **Effect:** Phase 1's Flink windows are grid-aligned by construction, so its
   "matches Phase 0 exactly" acceptance check compares like with like.
+
+## D-19 — Where the model server runs
+- **Paper:** `RunInference` inside the Beam pipeline.
+- **Chosen:** A separate FastAPI service (`model-server/`), called from Flink with Async I/O
+  and micro-batching (up to 16 windows, 20 ms linger). On the development laptop it runs
+  natively on Windows against the GPU, bound to 127.0.0.1, and containers reach it at
+  `host.docker.internal:8000`.
+- **Why:** Keeps Java streaming and Python ML apart, as production systems do. Running it
+  on the host avoids a ~5 GB CUDA image on a C: drive with 16 GB free, and binding to
+  loopback avoids a Windows firewall prompt.
+- **Effect:** None on results. A containerised CPU/GPU variant can be added for the
+  "runs on any laptop with Docker" goal.
+
+## D-20 — Stream stack versions (2026-11-19)
+- Flink **1.20.5** (LTS), flink-connector-kafka **3.4.0-1.20**, Iceberg **1.12.0** (the
+  Iceberg docs list 1.20 as maintained), Redpanda **v26.2.6**, Prometheus **v3.15.1**,
+  Grafana **13.2.6**. The build runs Maven inside `maven:3.9-eclipse-temurin-17`, so no JDK
+  is needed on the host.
+- **Why 1.20 over 2.2/2.3:** LTS, and the APIs and test harnesses are stable and well
+  documented; a later port to 2.x is a contained change.
+
+## D-21 — Phase 1 stream mechanics
+- **Run isolation:** every record carries `run_id`. The job's timestamp assigner gives
+  other runs' records `Long.MIN_VALUE`, so leftovers on the topic can never move this run's
+  watermark; they are filtered right after the source. The source starts from a timestamp
+  shortly before submission.
+- **One timeline for many series:** all TSB-UAD series start at ts 0 (D-17), so a run's
+  series are replayed together, interleaved by arrival time, and share one watermark.
+- **End of stream (D-12 implemented):** one record per partition with ts = 2^60 and
+  `eos: true`; per-partition watermarks reach "infinity" and every window fires.
+  Partitions with no data are covered by source idleness (10 s).
+- **Late data:** a point is late if the window that scores it has already fired. It goes
+  to `ts.late` and is still kept as context for later windows. The replay's late points are
+  delayed by more than max_lateness + horizon, which guarantees lateness.
+- **Delivery:** Kafka sinks are at-least-once in Phase 1; the scorer de-duplicates on
+  (run_id, series_id, ts). Exactly-once comes with the Iceberg sink.
+- **Acceptance tolerance:** the pipeline's AUC must equal Phase 0's. "Exact" is |Δ| ≤ 1e-6;
+  "near" (≤ 1e-3) is accepted only with an explanation, e.g. GPU kernels behaving
+  differently for different batch compositions in the model server.

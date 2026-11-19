@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "calm-model-server"
+version = "0.1.0"
+description = "TimesFM forecast service for the CALM-on-Flink replication"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+  "calm-bench",              # forecaster wrapper (bench/, installed editable)
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+  "prometheus-client>=0.20",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+calm-model-server = "calm_model_server.app:main"
+
+[tool.setuptools.packages.find]
+include = ["calm_model_server*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"

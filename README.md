@@ -18,7 +18,7 @@ implementation, with every place the paper is underspecified logged in
 | Phase | What | State |
 |---|---|---|
 | 0 | Benchmark harness + static TimesFM baseline (no streaming) | **done**: reproduces the paper's baseline ([results](docs/phase0-results.md)) |
-| 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference) | not started |
+| 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference) | in progress: code + tests written, first run pending |
 | 2 | LLM judge with delayed judgment, cache and budget cap | not started |
 | 3 | Closed loop: batching, fine-tune worker, in-flight model swap | not started |
 | 4 | Full benchmark run | not started |

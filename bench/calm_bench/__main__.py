@@ -66,6 +66,22 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--frac", type=float, default=paper.SPLIT_FRAC)
     s.add_argument("--min-groups", type=int, default=2)
     _baseline_args(sub.add_parser("baseline", help="static forecaster over the 20%% hold-out"))
+    r = sub.add_parser("replay", help="replay series into Kafka (Phase 1)")
+    r.add_argument("--set", default="WSD_94")
+    r.add_argument("--run-id", required=True)
+    r.add_argument("--bootstrap", default="localhost:19092")
+    r.add_argument("--topic", default="ts.raw")
+    r.add_argument("--max-lateness", type=int, default=10)
+    r.add_argument("--late-fraction", type=float, default=0.0)
+    r.add_argument("--speed", type=float, default=0.0, help="events/s; 0 = as fast as possible")
+    r.add_argument("--seed", type=int, default=42)
+    pa = sub.add_parser("pipeline-auc", help="score a pipeline run and compare with Phase 0")
+    pa.add_argument("--set", default="WSD_94")
+    pa.add_argument("--run-id", required=True)
+    pa.add_argument("--bootstrap", default="localhost:19092")
+    pa.add_argument("--baseline", type=Path, help="Phase 0 run dir (default runs/baseline)")
+    pa.add_argument("--timeout", type=float, default=900)
+    pa.add_argument("--idle", type=float, default=120)
     c = sub.add_parser("compare", help="baseline AUC vs. the paper's Orig. column")
     c.add_argument("--run", type=Path, help="run directory (default: runs/baseline)")
     p = sub.add_parser("phase0", help="download, index, check, select, baseline, compare")
@@ -90,6 +106,22 @@ def main(argv: list[str] | None = None) -> int:
         datasets.select_datasets(frac=a.frac, min_groups=a.min_groups)
     elif a.cmd == "baseline":
         _run_baseline(a, a.align)
+    elif a.cmd == "replay":
+        from .replay import ReplayConfig, replay
+        series = [datasets.load_series(n) for n in datasets.resolve_set(a.set)]
+        cfg = ReplayConfig(max_lateness=a.max_lateness, late_fraction=a.late_fraction, seed=a.seed)
+        info = replay(series, a.run_id, a.bootstrap, a.topic, cfg, a.speed)
+        out = runs_dir() / "phase1" / a.run_id
+        out.mkdir(parents=True, exist_ok=True)
+        import json as _json
+        (out / "replay.json").write_text(_json.dumps({"set": a.set, **info, "config": vars(cfg)}, indent=1),
+                                         encoding="utf-8")
+    elif a.cmd == "pipeline-auc":
+        from .pipeline_auc import run_check
+        series = [datasets.load_series(n) for n in datasets.resolve_set(a.set)]
+        rows = run_check(series, a.run_id, a.bootstrap, a.baseline or runs_dir() / "baseline",
+                         runs_dir() / "phase1" / a.run_id, a.timeout, a.idle)
+        return 0 if all(r.get("verdict") in ("exact", "near") for r in rows) else 3
     elif a.cmd == "compare":
         print(compare(a.run or runs_dir() / "baseline"))
     elif a.cmd == "phase0":

@@ -19,3 +19,6 @@ target/
 
 # Local env
 .env
+
+# Maven cache used by the dockerised build
+.m2/
