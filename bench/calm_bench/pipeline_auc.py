@@ -33,18 +33,51 @@ def expected_count(n: int, stride: int = 128) -> int:
     return max(0, n - first_scored_index(stride))
 
 
+DUP_FIELDS = ("actual", "score") + QKEYS
+
+
+def absorb(got: dict[str, dict[int, dict]], stats: dict[str, dict], r: dict) -> bool:
+    """Add one score record; return True if its (series, ts) is new.
+
+    At-least-once sinks re-emit whatever was produced between the last checkpoint and a
+    failure, so a restored job sends some (series, ts) twice. Those collapse onto one entry
+    (last write wins); `stats` counts them and records the largest disagreement between
+    a duplicate and the earlier copy, which must be 0 for a deterministic job."""
+    sid, ts = r["series_id"], int(r["ts"])
+    st = stats.setdefault(sid, {"records": 0, "duplicates": 0, "dup_max_abs_diff": 0.0})
+    st["records"] += 1
+    prev = got[sid].get(ts)
+    got[sid][ts] = r
+    if prev is None:
+        return True
+    st["duplicates"] += 1
+    for f in DUP_FIELDS:
+        a, b = prev.get(f), r.get(f)
+        if a is None or b is None:
+            continue
+        a, b = float(a), float(b)
+        if math.isnan(a) and math.isnan(b):
+            continue
+        st["dup_max_abs_diff"] = max(st["dup_max_abs_diff"], abs(a - b))
+    return False
+
+
 def collect(bootstrap: str, run_id: str, expected: dict[str, int], topic: str = "anomaly.scores",
-            timeout_s: float = 900, idle_s: float = 120) -> dict[str, dict[int, dict]]:
-    """Consume until every series has its expected number of distinct timestamps, or until
-    nothing new arrives for `idle_s`, or `timeout_s` passes. Duplicates (at-least-once
-    replays) collapse onto (series, ts), keeping the last record."""
+            timeout_s: float = 900, idle_s: float = 120, drain_s: float = 5,
+            stats: dict[str, dict] | None = None) -> dict[str, dict[int, dict]]:
+    """Consume until every series has its expected number of distinct timestamps (then keep
+    reading for `drain_s` to catch stragglers on other partitions), or until nothing new
+    arrives for `idle_s`, or `timeout_s` passes. Duplicates collapse onto (series, ts); see
+    `absorb`. The duplicate count is a lower bound if any arrive after the drain."""
     from confluent_kafka import Consumer
 
     c = Consumer({"bootstrap.servers": bootstrap, "group.id": f"calm-scorer-{run_id}-{time.time_ns()}",
                   "auto.offset.reset": "earliest", "enable.auto.commit": False})
     c.subscribe([topic])
     got: dict[str, dict[int, dict]] = {s: {} for s in expected}
+    stats = {} if stats is None else stats
     t0 = last_new = time.monotonic()
+    done_at = None
     try:
         while True:
             msg = c.poll(1.0)
@@ -52,11 +85,12 @@ def collect(bootstrap: str, run_id: str, expected: dict[str, int], topic: str = 
             if msg is not None and not msg.error():
                 r = json.loads(msg.value())
                 if r.get("run_id") == run_id and r.get("series_id") in got:
-                    if int(r["ts"]) not in got[r["series_id"]]:
+                    if absorb(got, stats, r):
                         last_new = now
-                    got[r["series_id"]][int(r["ts"])] = r
-            done = all(len(got[s]) >= n for s, n in expected.items())
-            if done or now - t0 > timeout_s or now - last_new > idle_s:
+            if done_at is None and all(len(got[s]) >= n for s, n in expected.items()):
+                done_at = now
+            if (done_at is not None and now - done_at >= drain_s) or now - t0 > timeout_s \
+                    or now - last_new > idle_s:
                 break
             if int(now - t0) % 30 == 0 and msg is None:
                 have = sum(len(v) for v in got.values())
@@ -158,6 +192,14 @@ def report(rows: list[dict], run_id: str) -> str:
         L.append(f"| {r['dataset']} | {r['auc']:.6f} | {r.get('baseline_auc', float('nan')):.6f} | "
                  f"{r.get('delta', float('nan')):+.2e} | {r.get('verdict', '—')} | {r['missing']} | "
                  f"{r['actual_max_abs_diff']:.2e} | {r['java_vs_python_score_max_abs_diff']:.2e} |")
+    if any("records" in r for r in rows):
+        L += ["", "### Delivery (`anomaly.scores`, at-least-once)", "",
+              "Records read for the run, how many repeated an earlier (series, ts), and the largest "
+              "difference between a repeat and the first copy (0 = the restored job recomputed the same values).", "",
+              "| Series | Records read | Duplicates | max|duplicate − first| |", "|---|---|---|---|"]
+        for r in rows:
+            if "records" in r:
+                L.append(f"| {r['dataset']} | {r['records']:,} | {r['duplicates']:,} | {r['dup_max_abs_diff']:.2e} |")
     late_rows = [r for r in rows if r.get("late_total")]
     if late_rows:
         L += ["", "### Late data", "",
@@ -185,15 +227,18 @@ def run_check(series: list[Series], run_id: str, bootstrap: str, baseline_dir: P
               check_late: bool = False) -> list[dict]:
     expected = {s.name: expected_count(len(s), stride) for s in series}
     print(f"waiting for {sum(expected.values()):,} scored points from {len(series)} series")
-    got = collect(bootstrap, run_id, expected, timeout_s=timeout_s, idle_s=idle_s)
+    stats: dict[str, dict] = {}
+    got = collect(bootstrap, run_id, expected, timeout_s=timeout_s, idle_s=idle_s, stats=stats)
     late = collect_late(bootstrap, run_id) if check_late else {}
     rows = []
     for s in series:
         bpath = baseline_dir / f"{s.name}.json"
         base = json.loads(bpath.read_text(encoding="utf-8")) if bpath.exists() else None
-        rows.append(score_series(s, got[s.name], base,
-                                 late_ts=late.get(s.name, set()) if check_late else None,
-                                 baseline_npz=baseline_dir / f"{s.name}.npz"))
+        row = score_series(s, got[s.name], base,
+                           late_ts=late.get(s.name, set()) if check_late else None,
+                           baseline_npz=baseline_dir / f"{s.name}.npz")
+        row.update(stats.get(s.name, {"records": 0, "duplicates": 0, "dup_max_abs_diff": 0.0}))
+        rows.append(row)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "result.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
     text = report(rows, run_id)

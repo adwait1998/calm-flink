@@ -11,3 +11,8 @@ $env:TORCH_HOME = "$DevCache\torch"
 $env:CUDA_CACHE_PATH = "$DevCache\cuda-cache"
 $env:TMP = "$DevCache\tmp"
 $env:TEMP = "$DevCache\tmp"
+# UTF-8 everywhere: Python writes UTF-8 to pipes, and PowerShell decodes it as UTF-8
+# (otherwise Windows code pages crash on characters like the Greek delta, or garble them in logs).
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }

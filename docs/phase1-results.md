@@ -46,12 +46,40 @@ watermarks every 200 ms, and at full replay speed the stream moves ~900 interval
 
 Worst |Δ| over 3 series: 7.22e-04. 0 exact, 3 near, 0 mismatched.
 
-## 3. Still open for Phase 1
+## 3. TaskManager killed mid-run (run `p1-20261120-101718`, 2026-11-20)
 
-- **TaskManager kill mid-run:** the first attempt killed and restarted the TaskManager; the job resumed, but the
-  launcher misread the replay's exit code. The re-run was cut short when Docker Desktop stopped because drive C:
-  ran out of space (Docker's disk image lived on C:). Pending: move Docker's disk image to E:, re-run.
+`scripts\phase1-tmkill.cmd` replays the same 115,300 points paced at 4,000 points/s (about 29 s), kills the
+TaskManager container 12 s in (`docker compose kill`: no graceful shutdown), starts it again 5 s later, and waits
+until Flink reports `numRestarts ≥ 1` and the job is RUNNING again.
+
+- 2 checkpoints had completed at the kill; the job restored from `chk-2` and finished the stream.
+- The result is identical to the undisturbed run: Δ = 0 on all three series, no missing points,
+  `actual` and Java/Python scores bit-identical.
+- The Kafka sink is at-least-once, so everything emitted between `chk-2` and the kill was emitted again:
+  **6,912 duplicate scores** (54 windows of 128). Every duplicate equals the first copy to the last bit, so the
+  restored job recomputes exactly the same forecasts and scores; the scorer collapses them on (series, ts).
+  The Iceberg sink below is what removes duplicates at the source.
+
+| Series | Pipeline AUC | Phase 0 AUC | Δ | Verdict | Missing | max|actual − data| | max|Java − Python score| |
+|---|---|---|---|---|---|---|---|
+| WSD_94 | 0.543458 | 0.543458 | +0.00e+00 | exact | 0 | 0.00e+00 | 0.00e+00 |
+| 101-freeway-traffic | 0.454423 | 0.454423 | +0.00e+00 | exact | 0 | 0.00e+00 | 0.00e+00 |
+| 9_3_500000_74.test_col_3 | 0.499285 | 0.499285 | +0.00e+00 | exact | 0 | 0.00e+00 | 0.00e+00 |
+
+| Series | Records read | Duplicates | max|duplicate − first| |
+|---|---|---|---|
+| WSD_94 | 20,426 | 2,304 | 0.00e+00 |
+| 101-freeway-traffic | 52,832 | 2,560 | 0.00e+00 |
+| 9_3_500000_74.test_col_3 | 48,570 | 2,048 | 0.00e+00 |
+
+The first attempt (2026-11-19) restarted correctly too, but the launcher lost the replay's exit code (a Windows
+PowerShell quirk with `Start-Process -PassThru`), and the re-run was cut short when Docker Desktop stopped because
+drive C: was full. Docker's disk image now lives on E: (`E:\DockerDesktopWSL`, setting `CustomWslDistroDir`).
+
+## 4. Still open for Phase 1
+
 - **Grafana dashboard** (input rate, window emit rate, forecast latency, late points, Kafka lag, checkpoint
-  duration): Prometheus scrapes Flink and the model server; the dashboard JSON is not written yet.
-- **Iceberg sink** (`calm.scores`, exactly-once): not built yet. Phase 1 writes to Kafka at-least-once and the
-  scorer de-duplicates on (run_id, series_id, ts).
+  duration): Prometheus scrapes Flink and the model server (386 `flink_*`/`calm_*` series, listed by
+  `-DumpMetrics`); the dashboard JSON is not written yet.
+- **Iceberg sink** (`calm.scores`, exactly-once): not built yet. Acceptance: repeat the TaskManager kill and find
+  no duplicate (run_id, series_id, ts) rows in the table.

@@ -18,7 +18,7 @@ implementation, with every place the paper is underspecified logged in
 | Phase | What | State |
 |---|---|---|
 | 0 | Benchmark harness + static TimesFM baseline (no streaming) | **done**: reproduces the paper's baseline ([results](docs/phase0-results.md)) |
-| 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference) | in progress: code + tests written, first run pending |
+| 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference) | mostly done: reproduces Phase 0 exactly, survives late data and a TaskManager kill ([results](docs/phase1-results.md)); Grafana dashboard and Iceberg sink to go |
 | 2 | LLM judge with delayed judgment, cache and budget cap | not started |
 | 3 | Closed loop: batching, fine-tune worker, in-flight model swap | not started |
 | 4 | Full benchmark run | not started |
@@ -34,47 +34,48 @@ unstated: how its shortened series names map to files (D-11), how the IQR band a
 anomaly score are built (D-03, D-13, D-14), and that hold-out windows sit on a fixed
 stream-style grid rather than starting at the split (D-18).
 
-## Phase 0 quickstart (Windows, NVIDIA GPU)
+**Phase 1 result.** Replaying three full series (115,300 points, out of order by up to 10
+intervals) through Redpanda and a Flink job that buffers, windows, gap-fills and calls a
+TimesFM model server asynchronously gives the same hold-out AUC as Phase 0 to the last bit
+(Δ = 0), with the Java scorer matching the Python one exactly. With 1% of points arriving
+after their window fired, they go to a side output and AUC moves by at most 7×10⁻⁴. Killing the
+TaskManager mid-stream, the job restores from its last checkpoint and still gives Δ = 0; the
+6,912 scores it re-emits to the at-least-once Kafka sink are bit-identical to the originals.
 
-One-time setup in an Anaconda Prompt (TimesFM 1.0 needs Python 3.10 or 3.11).
-`.\scripts\setup-env.ps1` does all of the following; the manual steps are:
+## Quickstart (Windows, NVIDIA GPU)
+
+Everything runs from double-clickable launchers in `scripts\` that log to `runs\logs\`.
+They need no conda: on first run they build a repo-local `.venv` (Python 3.11 via
+[`uv`](https://docs.astral.sh/uv/)), install a CUDA build of PyTorch and TimesFM 1.0
+(`timesfm==1.3.0`; the 2.x releases cannot load the 1.0 checkpoint), and keep every cache
+under `E:\DevCache` (`scripts\env.ps1`).
+
+| Launcher | What it does | Log |
+|---|---|---|
+| `run-phase0.cmd` | download TSB-UAD v2, check the paper's series, static TimesFM baseline, compare with the paper | `phase0-latest.log` |
+| `phase1.cmd` | build the Flink job (Maven in Docker), `docker compose up`, create topics, start the model server on the GPU, submit the job, replay, score against Phase 0 | `phase1-latest.log` |
+| `phase1-checks.cmd` | the late-data and TaskManager-kill variants of `phase1.cmd` | `phase1-late-latest.log`, `phase1-tmkill-latest.log` |
+| `rescore.cmd` | re-score the last run from Kafka, no replay | `rescore-latest.log` |
+| `stack-down.cmd` | stop the Docker stack | |
+
+Phase 1 also needs Docker Desktop (WSL 2 backend). The stack is Redpanda, a Flink 1.20
+JobManager and TaskManager, Prometheus and Grafana (`docker-compose.yml`); the model server
+runs natively so it can use the GPU, and containers reach it at `host.docker.internal:8000`.
+
+Manual Phase 0, in any Python 3.10/3.11 environment:
 
 ```powershell
-conda create -n calm python=3.11 -y
-conda activate calm
-nvidia-smi                      # confirm the GPU and driver
-# CUDA build of PyTorch (the plain PyPI wheel on Windows is CPU-only). Pick a cuXXX at or
-# below the "CUDA Version" nvidia-smi prints; cu128 covers RTX 20- through 50-series on a
-# recent driver. If pip finds no wheel, copy the Windows + Pip + CUDA command from
-# https://pytorch.org/get-started/locally/
+nvidia-smi   # pick a cuXXX at or below the "CUDA Version" it prints; cu128 covers RTX 20- to 50-series
 pip install torch --index-url https://download.pytorch.org/whl/cu128
-cd E:\JobHuntClaude\calm-flink\bench
-pip install -e ".[timesfm,dev]"
-python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+pip install -e "./bench[timesfm,dev,stream]"
+python -m calm_bench phase0
 ```
 
-Run Phase 0 from the repo root:
-
-```powershell
-cd E:\JobHuntClaude\calm-flink
-.\scripts\phase0.ps1
-```
-
-Or double-click `scripts\run-phase0.cmd`: it needs no conda, builds a repo-local `.venv`
-(Python 3.11 via `uv`) if conda isn't installed, installs everything, runs Phase 0 and logs
-to `runs\logs\phase0-latest.log`.
-
-That downloads TSB-UAD-Public-v2 (into `data\`, gitignored), checks the
-paper's named series are present, applies the paper's selection criteria,
-runs static TimesFM over the 21 series the paper reports numbers for, and
-writes `runs\baseline\compare.md`: our "Orig." AUC beside the paper's. A second run
-downloads nothing and skips selection.
-
-Smoke test without a GPU or TimesFM (naive forecaster, same pipeline):
-
-```powershell
-python -m calm_bench baseline --set core --forecaster naive --out runs\smoke
-```
+Phase 0 downloads TSB-UAD-Public-v2 into `data\` (gitignored), checks the paper's named series
+are present, applies the paper's selection criteria, runs static TimesFM over the 21 series the
+paper reports, and writes `runs\baseline\compare.md`: our "Orig." AUC beside the paper's.
+Smoke test without a GPU or TimesFM: `python -m calm_bench baseline --set core --forecaster naive --out runs\smoke`.
+Tests: `pytest bench/tests model-server/tests` and `mvn -f flink/pom.xml verify`.
 
 ## Layout
 

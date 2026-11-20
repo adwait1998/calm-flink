@@ -1,7 +1,7 @@
 import numpy as np
 
 from calm_bench import baseline as B
-from calm_bench.pipeline_auc import expected_count, report, score_series
+from calm_bench.pipeline_auc import absorb, expected_count, report, score_series
 from calm_bench.replay import EOS_TS, ReplayConfig, arrival_times, eos_record, interleave, record
 from calm_bench.scoring import anomaly_score, iqr_band
 from calm_bench.series import Series
@@ -103,3 +103,18 @@ def test_ontime_delta_is_zero_when_only_late_points_differ(tmp_path):
     row = score_series(s, recs, base, late_ts=late, baseline_npz=tmp_path / "syn.npz")
     assert row["late_total"] == 3 and row["late_in_test"] == 3
     assert row["ontime_delta"] == 0.0
+
+
+def test_absorb_counts_duplicates_and_their_disagreement():
+    got = {"a": {}, "b": {}}
+    stats = {}
+    rec = lambda sid, ts, score: {"series_id": sid, "ts": ts, "actual": 1.0, "score": score,
+                                  "q20": 0.0, "q30": 0.5, "q70": 1.5, "q80": 2.0}
+    assert absorb(got, stats, rec("a", 1, 0.0))
+    assert absorb(got, stats, rec("a", 2, 0.0))
+    assert not absorb(got, stats, rec("a", 2, 0.0))       # identical replay
+    assert absorb(got, stats, rec("b", 1, 3.0))
+    assert not absorb(got, stats, rec("b", 1, 3.25))      # replay that disagrees
+    assert stats["a"] == {"records": 3, "duplicates": 1, "dup_max_abs_diff": 0.0}
+    assert stats["b"]["duplicates"] == 1 and stats["b"]["dup_max_abs_diff"] == 0.25
+    assert len(got["a"]) == 2 and got["b"][1]["score"] == 3.25   # last write wins

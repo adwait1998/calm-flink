@@ -217,8 +217,15 @@ if ($DumpMetrics) {
 }
 
 # --- 9. Job metrics snapshot + cancel
+# The JobManager fills its metric store lazily (at most every 10 s), so the first read is
+# empty: prime it, wait, read again. Counts are network records between tasks, for the
+# current attempt only (they restart from 0 after a failover).
 try {
-    $vs = (Invoke-RestMethod "http://localhost:8081/jobs/$jobId").vertices | ForEach-Object { "$($_.name): in=$($_.metrics.'read-records') out=$($_.metrics.'write-records')" }
+    $null = Invoke-RestMethod "http://localhost:8081/jobs/$jobId"
+    Start-Sleep -Seconds 11
+    $vs = (Invoke-RestMethod "http://localhost:8081/jobs/$jobId").vertices | ForEach-Object {
+        $short = ($_.name -split " -> ")[0]
+        "${short}: in=$($_.metrics.'read-records') out=$($_.metrics.'write-records')" }
     $vs | ForEach-Object { Log "  vertex $_" }
 } catch { Log "could not read job vertices" }
 $exc = $null
