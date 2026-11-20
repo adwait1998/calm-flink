@@ -12,6 +12,7 @@ param(
 $ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
+. "$PSScriptRoot\env.ps1"   # caches and temp files on E:
 $logDir = Join-Path $repo "runs\logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $log = Join-Path $logDir "phase0-latest.log"
