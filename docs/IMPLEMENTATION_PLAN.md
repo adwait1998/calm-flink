@@ -11,6 +11,16 @@ phase until the current one's criteria pass.
 
 ## Updates since the plan was written (2026-10-25)
 
+- **Phase 2 done (2026-11-20).** Results: `docs/phase2-results.md`; hand check:
+  `docs/judge-spotcheck.md`. Changes from §6: judge model Claude Haiku 5.5 with structured outputs and
+  no temperature (D-07); the 25 before-points come from the scoring window, so they are always complete
+  (D-23); the cache key uses six significant digits, not six decimal places, and pacing follows the
+  API's rate-limit headers (D-24); `calm.verdicts` is a second path-based Iceberg table, laid out like
+  `calm.scores` (D-22). The
+  TaskManager is restarted before each run to work around a metaspace leak; move the Iceberg/Kafka jars
+  into Flink's `lib/` before Phase 4. Open: when a level shift predates the window, the judge often
+  says REMOVE although only the stale forecast is off (D-25); prompt v1 stays through Phase 4.
+
 - **Phase 1 done (2026-11-20).** Results and acceptance table: `docs/phase1-results.md`.
   Changes from §5: no MinIO or REST catalog; `calm.scores` is a path-based Iceberg table in
   a Docker volume and is read by a pyiceberg scorer container (D-22). Phase 1 AUC is computed

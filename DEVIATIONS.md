@@ -301,3 +301,18 @@ references are to that version.
   are tolerated.
 - **Failures:** a judge that cannot be reached, a refusal, or an exhausted budget all give REMOVE
   with a flag (`judge_failed`, `refused`, `budget_exhausted`), never a stalled stream.
+
+## D-25 — Judge quality: forecast lag read as a transient (Phase 2, open)
+- **Paper:** §3.5 shows the judge on examples; it reports no accuracy for it and does not publish the
+  prompt text.
+- **Found:** in the Phase 2 hand check (`docs/judge-spotcheck.md`) all 10 sampled KEEPs were right and
+  7 of 10 REMOVEs were wrong in one way: the level had shifted before the ±25-point window, so the points
+  before and after look alike and the judge calls the point transient, although the value is ordinary for
+  its neighbours and only the (stale) forecast is far from it. REMOVE then replaces good data with that
+  forecast. Roughly 80% agreement over all verdicts when weighted by class, from 20 points.
+- **Chosen for now:** keep prompt v1 unchanged through Phases 3 and 4, so the closed loop replicates the
+  paper's design as written, and treat a v2 prompt (say how far the forecast is from the surrounding
+  values; define REMOVE as "differs from its neighbours, which then carry on as before") as the candidate
+  for Phase 5's extension, measured by its effect on AUC. Changing the prompt is tuning, which the rules
+  hold until Phase 5. A v2 gets its own cache keys, so v1's verdicts stay replayable.
+

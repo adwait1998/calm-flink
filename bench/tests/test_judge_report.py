@@ -2,8 +2,9 @@ from calm_bench.judge_report import report, summarise
 from calm_bench.judge_spotcheck import sample
 
 
-def v(ts, decision="KEEP", cache=False, after=25, series="s", usd=0.0002):
+def v(ts, decision="KEEP", cache=False, after=25, series="s", usd=0.0002, reasoning="steady new level"):
     return {"series_id": series, "ts": ts, "decision": decision, "confidence": 0.8, "cache_hit": cache,
+            "reasoning": reasoning,
             "parse_failed": False, "budget_exhausted": False, "judge_failed": False, "refused": False,
             "after_count": after, "usd": usd, "input_tokens": 900, "output_tokens": 120, "latency_ms": 700,
             "judge_model": "claude-haiku-5-5", "prompt_version": "v1"}
@@ -15,6 +16,13 @@ def test_summary_checks_one_verdict_per_flagged_point():
     assert (s["verdicts"], s["missing"], s["duplicates"], s["unexpected"]) == (4, 1, 1, 1)
     assert (s["keep"], s["remove"], s["partial_context"]) == (2, 2, 1)
     assert abs(s["usd"] - 0.0008) < 1e-12
+    assert s["with_reasoning"] == 4
+
+
+def test_blank_reasoning_is_counted():
+    s = summarise([v(1), v(2, reasoning=""), v(3, reasoning=None), v(4, reasoning="  ")], {"s": {1, 2, 3, 4}})
+    assert s["with_reasoning"] == 1
+    assert "| Verdicts with reasoning text | 1 of 4 |" in report("r", s, None)
 
 
 def test_second_run_report_shows_full_cache_hits():

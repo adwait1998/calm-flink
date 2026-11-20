@@ -19,7 +19,7 @@ implementation, with every place the paper is underspecified logged in
 |---|---|---|
 | 0 | Benchmark harness + static TimesFM baseline (no streaming) | **done**: reproduces the paper's baseline ([results](docs/phase0-results.md)) |
 | 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference, Iceberg) | **done**: reproduces Phase 0 exactly, survives late data and a TaskManager kill with exactly-once Iceberg output ([results](docs/phase1-results.md)) |
-| 2 | LLM judge with delayed judgment, cache and budget cap | not started |
+| 2 | LLM judge with delayed judgment, cache and budget cap | **done**: one verdict per flagged point in Iceberg, 100% cache hits on a replay, $0.26 in total; hand check 13/20 ([results](docs/phase2-results.md), [spot check](docs/judge-spotcheck.md)) |
 | 3 | Closed loop: batching, fine-tune worker, in-flight model swap | not started |
 | 4 | Full benchmark run | not started |
 | 5 | Sensitivity sweeps + one extension | not started |
@@ -46,6 +46,16 @@ exactly one row per point.
 
 ![Grafana: the TaskManager-kill run, drain of the Kafka backlog after the restore](docs/img/phase1-dashboard-tmkill.png)
 
+**Phase 2 result.** Flink holds each flagged point until the 25 points after it have been scored,
+then asks an LLM judge (Claude Haiku 5.5, through a FastAPI service with a SQLite cache, a per-run
+budget cap and rate limiting that follows the API's own limits) whether it is a transient to REMOVE
+or a real shift to KEEP. On WSD_94's training portion all 1,237 flagged points got exactly one verdict
+in the Iceberg table `calm.verdicts`, each with its reasoning; a second replay was served entirely
+from the cache (0 calls, $0); the paper's CPU example comes back KEEP. All of Phase 2 cost $0.26 of
+API calls. A hand check of 20 verdicts agrees with every KEEP but only 3 of 10 REMOVEs: when a level
+shift began before the 25-point window, the judge mistakes a stale forecast for a transient point
+(D-25). The prompt stays as is for Phases 3–4 and a revised one is a Phase 5 candidate.
+
 ## Quickstart (Windows, NVIDIA GPU)
 
 Everything runs from double-clickable launchers in `scripts\` that log to `runs\logs\`.
@@ -61,6 +71,9 @@ under `E:\DevCache` (`scripts\env.ps1`).
 | `phase1-checks.cmd` | the late-data and TaskManager-kill variants of `phase1.cmd` | `phase1-late-latest.log`, `phase1-tmkill-latest.log` |
 | `rescore.cmd` | re-score the last run from Kafka, no replay | `rescore-latest.log` |
 | `check-dashboard.cmd` | check every Grafana panel query returns data for the last run, and screenshot the dashboard (Grafana: http://localhost:3000) | `check-dashboard-latest.log` |
+| `phase2.cmd` | Phase 2: as `phase1.cmd` on WSD_94's training portion with the LLM judge (needs `ANTHROPIC_API_KEY` in `.env`), golden tests, then a second run from the cache | `phase2-run1-latest.log`, `phase2-run2-latest.log` |
+| `phase2-dryrun.cmd` | the same with a deterministic stand-in judge, no API key | `phase2-dryrun-latest.log` |
+| `judge-spotcheck.cmd`, `judge-report.cmd`, `judge-spend.cmd` | plots of 20 sampled verdicts; re-read the verdicts from Iceberg; the judge's spend per run | `judge-*.log` |
 | `stack-down.cmd` | stop the Docker stack | |
 
 Phase 1 also needs Docker Desktop (WSL 2 backend). The stack is Redpanda, a Flink 1.20
@@ -69,6 +82,9 @@ runs natively so it can use the GPU, and containers reach it at `host.docker.int
 Scores land in Kafka (`anomaly.scores`) and in the Iceberg table `calm.scores` (Docker volume
 `iceberg-warehouse`), which the `scorer` container reads:
 `docker compose run --rm scorer pipeline-auc --source iceberg --set WSD_94 --run-id <run>`.
+Phase 2 adds the `judge` service (compose profile `judge`, port 8001); copy `.env.example` to `.env`
+and set `ANTHROPIC_API_KEY`. `CALM_JUDGE_LLM=ollama` uses a local model instead
+([bake-off](docs/judge-bakeoff.md)).
 
 Manual Phase 0, in any Python 3.10/3.11 environment:
 
@@ -83,7 +99,7 @@ Phase 0 downloads TSB-UAD-Public-v2 into `data\` (gitignored), checks the paper'
 are present, applies the paper's selection criteria, runs static TimesFM over the 21 series the
 paper reports, and writes `runs\baseline\compare.md`: our "Orig." AUC beside the paper's.
 Smoke test without a GPU or TimesFM: `python -m calm_bench baseline --set core --forecaster naive --out runs\smoke`.
-Tests: `pytest bench/tests model-server/tests` and `mvn -f flink/pom.xml verify`.
+Tests: `pytest bench/tests model-server/tests judge/tests` and `mvn -f flink/pom.xml verify`.
 
 ## Layout
 
