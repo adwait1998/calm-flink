@@ -6,7 +6,12 @@ rem Needs ANTHROPIC_API_KEY in .env (see .env.example). Spend is capped at CALM_
 rem Logs: runs\logs\phase2-run1-latest.log and runs\logs\phase2-run2-latest.log
 cd /d "%~dp0.."
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0phase1.ps1" -Judge -Portion train -Set WSD_94 -LogName phase2-run1
+if errorlevel 1 (
+    echo Run 1 failed: see runs\logs\phase2-run1-latest.log. Run 2 skipped.
+    goto :done
+)
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0phase1.ps1" -Judge -Portion train -Set WSD_94 -LogName phase2-run2 -SkipBuild -SkipGolden
+:done
 echo.
 echo Finished. Logs: %cd%\runs\logs\phase2-run1-latest.log and phase2-run2-latest.log
 pause

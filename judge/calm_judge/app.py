@@ -6,7 +6,8 @@ GET  /health, /metrics (Prometheus)
 
 Config (env): ANTHROPIC_API_KEY, CALM_JUDGE_LLM=anthropic|ollama|heuristic, CALM_JUDGE_MODEL
 (claude-haiku-5-5), CALM_JUDGE_MAX_USD (5.00 per run), CALM_JUDGE_MAX_CALLS (0 = no limit),
-CALM_JUDGE_RPM (50), CALM_JUDGE_CONCURRENCY (8), CALM_JUDGE_TIMEOUT_S (20),
+CALM_JUDGE_RPM (auto: 80% of the limits the API reports, starting at 50; or a number),
+CALM_JUDGE_RPM_MAX (1000), CALM_JUDGE_CONCURRENCY (8), CALM_JUDGE_TIMEOUT_S (20),
 CALM_JUDGE_MAX_TOKENS (1024), CALM_JUDGE_EFFORT (low), CALM_JUDGE_CACHE (/data/judge-cache.sqlite),
 CALM_JUDGE_HOST (0.0.0.0), CALM_JUDGE_PORT (8001).
 Ollama: CALM_JUDGE_OLLAMA_MODEL (qwen3:4b), CALM_JUDGE_OLLAMA_URL (http://host.docker.internal:11434),
@@ -75,7 +76,8 @@ def make_llm(env=os.environ):
                         max_tokens=int(env.get("CALM_JUDGE_MAX_TOKENS", 1024)),
                         effort=env.get("CALM_JUDGE_EFFORT", "low"),
                         timeout_s=float(env.get("CALM_JUDGE_TIMEOUT_S", 20)),
-                        rpm=float(env.get("CALM_JUDGE_RPM", 50)),
+                        rpm=env.get("CALM_JUDGE_RPM", "auto"),
+                        rpm_max=float(env.get("CALM_JUDGE_RPM_MAX", 1000)),
                         concurrency=int(env.get("CALM_JUDGE_CONCURRENCY", 8)))
 
 
@@ -121,8 +123,11 @@ def create_app(judge: Judge | None = None) -> FastAPI:
     @app.get("/health")
     async def health():
         j = state["judge"]
+        lim = getattr(j.llm, "limiter", None)
         return {"status": "ok", "model": j.model, "prompt_version": j.prompt_version,
-                "cap_usd_per_run": j.budget.max_usd, "cached_verdicts": j.store.verdict_count()}
+                "cap_usd_per_run": j.budget.max_usd, "cached_verdicts": j.store.verdict_count(),
+                "calls_per_minute": lim.rpm if lim else None,
+                "api_limits": getattr(j.llm, "limits_seen", None)}
 
     @app.get("/metrics")
     async def metrics():

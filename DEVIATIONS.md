@@ -292,8 +292,10 @@ references are to that version.
   before it starts, so concurrent calls cannot overshoot; it then settles at the cost the API
   reports. Prices are in `judge/calm_judge/budget.py` (Haiku 5.5: $0.10 / $0.50 per million
   tokens, prompts under 100K tokens). Over the cap a point gets REMOVE with `budget_exhausted`.
-- **Rate:** at most `CALM_JUDGE_RPM` calls per minute (default 50, API tier 1), 8 at a time; the
-  SDK retries 429/5xx with backoff. Flink allows 512 judge requests in flight and waits up to
+- **Rate:** 8 calls at a time, paced to 80% of the tightest per-minute limit the API reports in its
+  `anthropic-ratelimit-*` headers (requests, input tokens, output tokens), starting at 50 calls/min
+  (API tier 1) until the first answer; `CALM_JUDGE_RPM` fixes it instead. The SDK retries 429/5xx
+  with backoff. Flink allows 512 judge requests in flight and waits up to
   30 minutes for each. When flagged points are dense the judge back-pressures the whole job; with
   the judge on, checkpoints are unaligned so they keep completing, and up to 5 failures in a row
   are tolerated.

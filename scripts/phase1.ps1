@@ -90,20 +90,22 @@ if ($LASTEXITCODE -ne 0) {
 Run "docker" @("version", "--format", "client {{.Client.Version}} / server {{.Server.Version}}") | Out-Null
 
 # --- 2. Build the Flink job (Maven runs inside Docker; no JDK needed on Windows)
+# Rebuild when the sources' content differs from what the jar was built from (a timestamp check
+# missed an edit made while a build was running).
+. "$PSScriptRoot\flink-hash.ps1"
 $jar = Join-Path $repo "flink\target\calm-job.jar"
-$stale = -not (Test-Path $jar)
-if (-not $stale) {
-    $jarTime = (Get-Item $jar).LastWriteTime
-    $newer = Get-ChildItem -Recurse -File (Join-Path $repo "flink\src"), (Join-Path $repo "flink\pom.xml") |
-        Where-Object { $_.LastWriteTime -gt $jarTime }
-    $stale = [bool]$newer
-}
+$hashFile = Join-Path $repo "flink\target\source.sha256"
+$srcHash = Get-FlinkSourceHash $repo
+$stale = -not (Test-Path $jar) -or -not (Test-Path $hashFile) -or ((Get-Content $hashFile -Raw).Trim() -ne $srcHash)
 if ($stale -and -not $SkipBuild) {
     New-Item -ItemType Directory -Force -Path (Join-Path $repo ".m2") | Out-Null
     $goal = if ($SkipTests) { @("-B", "-ntp", "-DskipTests", "package") } else { @("-B", "-ntp", "verify") }
     $rc = Run "docker" (@("run", "--rm", "-v", "${repo}\flink:/src", "-v", "${repo}\.m2:/root/.m2",
                           "-w", "/src", "maven:3.9-eclipse-temurin-17", "mvn") + $goal)
     if ($rc -ne 0 -or -not (Test-Path $jar)) { Fail "flink-build" }
+    Set-Content -Path $hashFile -Value $srcHash -Encoding ASCII
+} elseif ($stale) {
+    Log "WARNING: flink sources changed since the jar was built, but -SkipBuild was given"
 }
 Log ("jar: " + (Get-Item $jar).Length + " bytes")
 
@@ -114,6 +116,11 @@ if (-not (Wait-Until "redpanda" {
         $h = & docker compose exec -T redpanda rpk cluster health 2>$null | Out-String
         $h -match "Healthy:\s+true" } 180)) { Fail "redpanda-not-healthy" }
 if (-not (Wait-Until "flink rest" { Http-Ok "http://localhost:8081/overview" } 120)) { Fail "flink-rest" }
+# A fresh TaskManager per run: job classloaders leak metaspace across jobs (see docker-compose.yml).
+Run "docker" @("compose", "restart", "taskmanager") | Out-Null
+if (-not (Wait-Until "taskmanager registered" {
+        try { (Invoke-RestMethod "http://localhost:8081/overview").taskmanagers -ge 1 -and
+              (Invoke-RestMethod "http://localhost:8081/overview")."slots-available" -ge 1 } catch { $false } } 120)) { Fail "taskmanager" }
 
 # --- 4. Topics (idempotent). Small segments + 1-day retention keep Redpanda's disk use low
 #        (Docker's disk image may sit on a nearly full C: drive).

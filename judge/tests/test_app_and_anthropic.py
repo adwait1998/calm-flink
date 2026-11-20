@@ -40,11 +40,17 @@ def test_anthropic_request_shape_and_response_handling():
             "content": [{"type": "thinking", "thinking": "", "signature": "sig"},
                         {"type": "text", "text": '{"reasoning_steps":"ok","decision":"KEEP","confidence_score":0.9}'}],
             "stop_reason": "end_turn", "stop_sequence": None,
-            "usage": {"input_tokens": 812, "output_tokens": 97}})
+            "usage": {"input_tokens": 812, "output_tokens": 97}},
+            headers={"anthropic-ratelimit-requests-limit": "1000",
+                     "anthropic-ratelimit-input-tokens-limit": "450000",
+                     "anthropic-ratelimit-output-tokens-limit": "90000"})
 
     client = AsyncAnthropic(api_key="test", http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)))
-    llm = AnthropicLLM(client=client, rpm=0)
+    llm = AnthropicLLM(client=client, rpm="auto")
+    assert llm.limiter.rpm == 50
     r = asyncio.run(llm.complete("sys", "user text"))
+    # requests 0.8*1000=800, input 0.8*450000/812=443, output 0.8*90000/97=742 -> input tokens bind
+    assert abs(llm.limiter.rpm - 0.8 * 450000 / 812) < 1
     b = seen["body"]
     assert seen["path"] == "/v1/messages" and b["model"] == "claude-haiku-5-5" and b["max_tokens"] == 1024
     assert not {"temperature", "top_p", "top_k"} & b.keys()
@@ -101,3 +107,12 @@ def test_ollama_models_cost_nothing_but_keep_the_budget():
     j = make_judge(env={"CALM_JUDGE_LLM": "ollama", "CALM_JUDGE_OLLAMA_MODEL": "phi4-mini:latest"},
                    store=Store(":memory:"))
     assert j.model == "ollama/phi4-mini:latest" and price_for(j.model) == {"input": 0.0, "output": 0.0}
+
+
+def test_rpm_from_limits_takes_the_tightest_and_ignores_missing_headers():
+    from calm_judge.llm import rpm_from_limits
+    assert rpm_from_limits({}, 900, 200) is None
+    assert rpm_from_limits({"anthropic-ratelimit-requests-limit": "50"}, 900, 200) == 40
+    h = {"anthropic-ratelimit-requests-limit": "4000", "anthropic-ratelimit-input-tokens-limit": "50000",
+         "anthropic-ratelimit-output-tokens-limit": "10000"}
+    assert rpm_from_limits(h, 1000, 200) == 40       # output tokens: 0.8 * 10000 / 200

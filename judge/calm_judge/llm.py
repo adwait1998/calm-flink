@@ -41,9 +41,14 @@ class RateLimiter:
     instead of leaning on 429 retries)."""
 
     def __init__(self, rpm: float):
+        self.rpm = rpm
         self.interval = 60.0 / rpm if rpm and rpm > 0 else 0.0
         self._next = 0.0
         self._lock = asyncio.Lock()
+
+    def set_rpm(self, rpm: float) -> None:
+        self.rpm = rpm
+        self.interval = 60.0 / rpm if rpm and rpm > 0 else 0.0
 
     async def wait(self) -> None:
         if not self.interval:
@@ -56,18 +61,46 @@ class RateLimiter:
             await asyncio.sleep(delay)
 
 
+def rpm_from_limits(headers, avg_in: float, avg_out: float, share: float = 0.8) -> float | None:
+    """Calls per minute that stay within `share` of every per-minute limit the API reports in its
+    anthropic-ratelimit-* headers (requests, input tokens, output tokens); None if none reported."""
+    def num(name):
+        try:
+            return float(headers.get(name))
+        except (TypeError, ValueError):
+            return None
+    caps = []
+    req = num("anthropic-ratelimit-requests-limit")
+    if req:
+        caps.append(share * req)
+    itpm = num("anthropic-ratelimit-input-tokens-limit")
+    if itpm and avg_in > 0:
+        caps.append(share * itpm / avg_in)
+    otpm = num("anthropic-ratelimit-output-tokens-limit")
+    if otpm and avg_out > 0:
+        caps.append(share * otpm / avg_out)
+    return min(caps) if caps else None
+
+
 class AnthropicLLM:
+    """`rpm` = a fixed calls-per-minute pace, or "auto": start at 50 (API tier 1) and follow 80% of
+    the limits the API reports, never above `rpm_max`."""
+
     def __init__(self, model: str = "claude-haiku-5-5", max_tokens: int = 1024, effort: str = "low",
-                 timeout_s: float = 20.0, max_retries: int = 4, rpm: float = 50, concurrency: int = 8,
-                 client=None):
+                 timeout_s: float = 20.0, max_retries: int = 4, rpm="auto", concurrency: int = 8,
+                 rpm_max: float = 1000, client=None):
         from anthropic import AsyncAnthropic
         self.model = model
         self.max_tokens = max_tokens
         self.effort = effort
         # The SDK retries connection errors, 408/409/429 and 5xx with exponential backoff and jitter.
         self.client = client or AsyncAnthropic(timeout=timeout_s, max_retries=max_retries)
-        self.limiter = RateLimiter(rpm)
+        self.auto = str(rpm).strip().lower() == "auto"
+        self.rpm_max = rpm_max
+        self.limiter = RateLimiter(50.0 if self.auto else float(rpm))
         self.sem = asyncio.Semaphore(concurrency)
+        self._n, self._in, self._out = 0, 0, 0
+        self.limits_seen: dict | None = None
 
     async def complete(self, system: str, user: str) -> LlmReply:
         import anthropic
@@ -77,16 +110,36 @@ class AnthropicLLM:
         async with self.sem:
             await self.limiter.wait()
             try:
-                msg = await self.client.messages.create(
+                raw = await self.client.messages.with_raw_response.create(
                     model=self.model, max_tokens=self.max_tokens, system=system,
                     messages=[{"role": "user", "content": user}], output_config=output_config)
+                msg = await raw.parse()
             except anthropic.APIError as e:
                 raise LlmError(f"{type(e).__name__}: {e}") from e
         text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
         u = msg.usage
         input_tokens = (u.input_tokens or 0) + (u.cache_creation_input_tokens or 0) + (u.cache_read_input_tokens or 0)
+        self._adapt(raw.headers, input_tokens, u.output_tokens or 0)
         return LlmReply(text, input_tokens, u.output_tokens or 0, msg.stop_reason or "", msg.model,
                         getattr(msg, "_request_id", None))
+
+    def _adapt(self, headers, input_tokens: int, output_tokens: int) -> None:
+        self._n += 1
+        self._in += input_tokens
+        self._out += output_tokens
+        if not self.auto:
+            return
+        rpm = rpm_from_limits(headers, self._in / self._n, max(self._out / self._n, 1))
+        if rpm is None:
+            return
+        rpm = max(1.0, min(rpm, self.rpm_max))
+        if abs(rpm - self.limiter.rpm) / self.limiter.rpm > 0.05:
+            import logging
+            self.limits_seen = {k: headers.get(k) for k in (
+                "anthropic-ratelimit-requests-limit", "anthropic-ratelimit-input-tokens-limit",
+                "anthropic-ratelimit-output-tokens-limit")}
+            logging.getLogger("calm_judge").info("API limits %s -> pacing at %.0f calls/min", self.limits_seen, rpm)
+            self.limiter.set_rpm(rpm)
 
 
 class OllamaLLM:

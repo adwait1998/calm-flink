@@ -33,8 +33,8 @@ def flagged_points(warehouse: str, run_id: str) -> dict[str, set[int]]:
     return out
 
 
-def wait_for_verdicts(warehouse: str, run_id: str, timeout_s: float = 3600, poll_s: float = 10,
-                      idle_s: float = 300) -> tuple[list[dict], dict[str, set[int]]]:
+def wait_for_verdicts(warehouse: str, run_id: str, timeout_s: float = 3600, poll_s: float = 15,
+                      idle_s: float = 600) -> tuple[list[dict], dict[str, set[int]]]:
     """Poll until every flagged point has a verdict, nothing new arrives for idle_s, or timeout."""
     t0 = last_change = time.monotonic()
     seen = -1
@@ -46,9 +46,12 @@ def wait_for_verdicts(warehouse: str, run_id: str, timeout_s: float = 3600, poll
         now = time.monotonic()
         if have != seen:
             seen, last_change = have, now
-        if (want and have >= want) or now - t0 > timeout_s or now - last_change > idle_s:
+        # Rows become visible only when a checkpoint commits, so before the first commit there is
+        # nothing to wait on but the overall timeout.
+        if (want and have >= want) or now - t0 > timeout_s or (want and now - last_change > idle_s):
             return verdicts, flagged
-        print(f"  calm.verdicts: {have:,} / {want:,} flagged points judged for {run_id}", flush=True)
+        print(f"  calm.verdicts: {have:,} / {want:,} flagged points judged for {run_id} "
+              f"({int(now - t0)} s)", flush=True)
         time.sleep(poll_s)
 
 

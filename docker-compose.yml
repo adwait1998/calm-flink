@@ -87,7 +87,12 @@ services:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 2
-        taskmanager.memory.process.size: 1728m
+        taskmanager.memory.process.size: 2048m
+        # Each job loads Iceberg, Kafka and Parquet into its own classloader, and something keeps
+        # old classloaders alive (Iceberg's static worker pools, most likely), so metaspace fills up
+        # across jobs: the default 256m ran out after ~8 jobs. More room here, and phase1.ps1
+        # restarts the TaskManager before each run.
+        taskmanager.memory.jvm-metaspace.size: 512m
         state.checkpoints.dir: file:///checkpoints
         metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
         metrics.reporter.prom.port: 9249

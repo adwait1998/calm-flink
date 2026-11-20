@@ -25,5 +25,10 @@ Add-Content -Path $log -Value ("> docker " + ($argv -join " ")) -Encoding UTF8
     Add-Content -Path $log -Value $s -Encoding UTF8
 }
 $rc = $LASTEXITCODE
+if ($rc -eq 0) {
+    . "$PSScriptRoot\flink-hash.ps1"
+    # hash taken after the build: an edit during the build makes the next run rebuild
+    Set-Content -Path (Join-Path $repo "flink\target\source.sha256") -Value (Get-FlinkSourceHash $repo) -Encoding ASCII
+}
 Set-Content -Path $status -Value "DONE rc=$rc $(Get-Date -Format s)" -Encoding UTF8
 exit $rc
