@@ -83,6 +83,9 @@ def main(argv: list[str] | None = None) -> int:
     pa.add_argument("--timeout", type=float, default=900)
     pa.add_argument("--idle", type=float, default=120)
     pa.add_argument("--check-late", action="store_true", help="also read ts.late and report on-time AUC")
+    pa.add_argument("--source", choices=("kafka", "iceberg"), default="kafka",
+                    help="read anomaly.scores from Kafka, or the calm.scores Iceberg table")
+    pa.add_argument("--warehouse", default="/warehouse", help="Iceberg warehouse path (--source iceberg)")
     dc = sub.add_parser("check-dashboard", help="run every Grafana panel query against Prometheus")
     dc.add_argument("--dashboard", type=Path, default=Path("infra/grafana/dashboards/calm-pipeline.json"))
     dc.add_argument("--prom", default="http://localhost:9090")
@@ -125,7 +128,11 @@ def main(argv: list[str] | None = None) -> int:
         from .pipeline_auc import run_check
         series = [datasets.load_series(n) for n in datasets.resolve_set(a.set)]
         rows = run_check(series, a.run_id, a.bootstrap, a.baseline or runs_dir() / "baseline",
-                         runs_dir() / "phase1" / a.run_id, a.timeout, a.idle, check_late=a.check_late)
+                         runs_dir() / "phase1" / a.run_id, a.timeout, a.idle, check_late=a.check_late,
+                         source=a.source, warehouse=a.warehouse)
+        if a.source == "iceberg" and any(r.get("duplicates", 0) for r in rows):
+            print("FAIL: duplicate (series, ts) rows in calm.scores: the sink is not exactly-once")
+            return 5
         if a.check_late:   # late points change windows by design; the on-time Δ is reported, not gated
             return 0 if all(r.get("status") == "ok" for r in rows) else 3
         return 0 if all(r.get("verdict") in ("exact", "near") for r in rows) else 3

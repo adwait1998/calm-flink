@@ -26,6 +26,7 @@ public class PipelineConfig implements Serializable {
     public int maxRetries = 3;
     public long backoffMs = 500;
     public long checkpointMs = 10_000;
+    public String icebergWarehouse = "";  // e.g. file:///warehouse; empty = no Iceberg sink
 
     public static PipelineConfig fromArgs(String[] args) {
         ParameterTool p = ParameterTool.fromArgs(args);
@@ -50,6 +51,7 @@ public class PipelineConfig implements Serializable {
         c.maxRetries = p.getInt("max-retries", c.maxRetries);
         c.backoffMs = p.getLong("backoff-ms", c.backoffMs);
         c.checkpointMs = p.getLong("checkpoint-ms", c.checkpointMs);
+        c.icebergWarehouse = p.get("iceberg-warehouse", c.icebergWarehouse);
         return c;
     }
 }

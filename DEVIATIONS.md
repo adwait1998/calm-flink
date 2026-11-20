@@ -226,8 +226,35 @@ references are to that version.
 - **Late data:** a point is late if the window that scores it has already fired. It goes
   to `ts.late` and is still kept as context for later windows. The replay's late points are
   delayed by more than max_lateness + horizon, which guarantees lateness.
-- **Delivery:** Kafka sinks are at-least-once in Phase 1; the scorer de-duplicates on
-  (run_id, series_id, ts). Exactly-once comes with the Iceberg sink.
+- **Delivery:** Kafka sinks are at-least-once; the scorer de-duplicates on
+  (run_id, series_id, ts) and counts the repeats. The `calm.scores` Iceberg table is the
+  exactly-once copy (D-22).
 - **Acceptance tolerance:** the pipeline's AUC must equal Phase 0's. "Exact" is |Δ| ≤ 1e-6;
   "near" (≤ 1e-3) is accepted only with an explanation, e.g. GPU kernels behaving
   differently for different batch compositions in the model server.
+
+## D-22 — Where `calm.scores` lives (Phase 1)
+- **Plan:** Iceberg tables in MinIO behind an Iceberg REST catalog.
+- **Done instead:** a path-based (Hadoop) Iceberg table at `file:///warehouse/calm/scores`,
+  where `/warehouse` is the Docker volume `iceberg-warehouse` (inside Docker's disk image on E:).
+  Partitioned by `run_id`, format v2, zstd Parquet. A first try bind-mounted `runs/warehouse`
+  from Windows: Docker Desktop emulates Unix ownership there, and the TaskManager (user
+  `flink`) could not write into directories the job client had created as root.
+- **Why:** MinIO's community edition stopped publishing images and binaries in October 2025
+  and its repository is archived. What Phase 1 tests is the sink's exactly-once commit
+  protocol (data files closed at each checkpoint and committed when it completes, with the
+  checkpoint id in the snapshot summary), and that protocol does not depend on where the files
+  are stored. An object store adds moving parts without changing the guarantee under test.
+- **Reading it:** the table stores absolute paths (`file:/warehouse/...`), so the scorer reads
+  it in a small container (`infra/scorer`, pyiceberg 0.12.0) that mounts the same volume at
+  the same path. It reads through Iceberg metadata only, so data files a killed TaskManager wrote
+  but never committed are invisible. Reading the Parquet files directly would count them.
+- **Cost:** Iceberg's Flink module needs Hadoop's classes even for a local file system. Hadoop's
+  shaded client (`hadoop-client-api/-runtime` 3.4.1) goes on Flink's classpath through
+  `HADOOP_CLASSPATH` (Flink's documented setup; the build copies the jars to
+  `flink/target/hadoop-lib`). Bundled in the job jar instead, Hadoop's JVM shutdown hook fails
+  once Flink has closed the job's classloader. The job jar grew from 20 MB to about 60 MB
+  (Iceberg's runtime). A Hadoop table relies on atomic rename for commits, which is fine for one
+  writer and not a production setup.
+- **Later:** an S3-compatible store (SeaweedFS or Garage) with a REST catalog (Apache Polaris
+  or Lakekeeper) when Phase 3's model registry needs shared object storage anyway.

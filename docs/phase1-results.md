@@ -104,7 +104,38 @@ The TaskManager-kill run above, as the dashboard shows it:
   950 actually emitted: whatever the dead TaskManager did after its last scrape is lost). The scorer's counts in
   section 3 are exact.
 
-## 5. Still open for Phase 1
+## 5. Exactly-once Iceberg sink (run `p1-20261120-110050`, TaskManager killed)
 
-- **Iceberg sink** (`calm.scores`, exactly-once): not built yet. Acceptance: repeat the TaskManager kill and find
-  no duplicate (run_id, series_id, ts) rows in the table.
+Scores also go to `calm.scores`, an Iceberg table partitioned by `run_id` (D-22), through Iceberg's Flink sink:
+data files are closed at each checkpoint and committed only when the checkpoint completes, with the checkpoint id
+recorded in the snapshot. The TaskManager-kill run repeated with the sink on (restored from `chk-1`), then scored
+twice: once from Kafka, once from the table, read through its metadata by `pyiceberg` in the scorer container.
+
+| Series | Kafka rows read | Kafka duplicates | Iceberg rows | Iceberg duplicates | AUC Δ vs. Phase 0 (both) |
+|---|---|---|---|---|---|
+| WSD_94 | 25,930 | 7,808 | 18,122 | **0** | 0 |
+| 101-freeway-traffic | 58,080 | 7,808 | 50,272 | **0** | 0 |
+| 9_3_500000_74.test_col_3 | 54,202 | 7,680 | 46,522 | **0** | 0 |
+
+- The kill landed early (one checkpoint done), so the restored job re-emitted 23,296 scores to Kafka; all equal the
+  first copies bit for bit.
+- The table holds exactly the 114,916 expected rows, one per (series, ts). The rows the killed TaskManager had
+  written after `chk-1` sat in data files no snapshot references, so they are invisible.
+- Final table state: 3 snapshots, `flink.max-committed-checkpoint-id` = 6, `flink.job-id` = the job's id. A
+  restore checks this before re-committing, so a checkpoint is never committed twice.
+- The first attempt failed: the warehouse was a Windows bind mount, the `flink run` client (root under `docker exec`)
+  created the table directories, and the TaskManager (user `flink`) could not write into them ("Mkdirs failed").
+  Now the warehouse is a Docker volume and the job is submitted as `flink`.
+
+## 6. Phase 1 acceptance
+
+| Criterion (docs/IMPLEMENTATION_PLAN.md §5) | Result |
+|---|---|
+| Full series replayed with the static model, AUC equals Phase 0 within 1e-6, 3 datasets | Δ = 0 on all three (§1), and again from Iceberg (§5) |
+| `--late-fraction 0.01`: late points in the side output, AUC on non-late points as expected | 1,102 late points routed; AUC within 7×10⁻⁴ (§2) |
+| Operator harness tests and `mvn verify` green | 20 Java tests, 51 Python tests |
+| Grafana: input rate, window emit rate, forecast latency p50/p99, late points, Kafka lag, checkpoint duration | all present and checked against Prometheus (§4) |
+| Kill the TaskManager mid-run: job restarts from checkpoint, no duplicate rows in `calm.scores` | restored from checkpoint, 0 duplicates (§3, §5) |
+
+Two plan items changed: AUC is computed from both Kafka and Iceberg rather than Iceberg only, and the table lives in
+a local Hadoop-style warehouse instead of MinIO behind a REST catalog (D-22).

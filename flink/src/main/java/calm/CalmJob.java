@@ -1,5 +1,6 @@
 package calm;
 
+import calm.io.IcebergScores;
 import calm.io.Json;
 import calm.io.RawPointDeserializer;
 import calm.model.ForecastedWindow;
@@ -19,9 +20,11 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Phase 1 entry point: ts.raw (Kafka) -> CALM pipeline -> anomaly.scores (Kafka).
+ * Phase 1 entry point: ts.raw (Kafka) -> CALM pipeline -> anomaly.scores (Kafka, at-least-once)
+ * and, with --iceberg-warehouse, the calm.scores Iceberg table (exactly-once).
  *
- * <pre>flink run -d calm-job.jar --run-id r1 --bootstrap redpanda:9092 --model-server http://host.docker.internal:8000</pre>
+ * <pre>flink run -d calm-job.jar --run-id r1 --bootstrap redpanda:9092 --model-server http://host.docker.internal:8000 \
+ *     --iceberg-warehouse file:///warehouse</pre>
  */
 public final class CalmJob {
     private CalmJob() {}
@@ -51,6 +54,9 @@ public final class CalmJob {
                 (SerializationSchema<ScoredPoint>) Json::scoredPoint,
                 (SerializationSchema<ScoredPoint>) p -> p.seriesId.getBytes(StandardCharsets.UTF_8)))
                 .name("sink-anomaly-scores").uid("sink-anomaly-scores");
+        if (!c.icebergWarehouse.isEmpty()) {
+            IcebergScores.sink(out.scored, c.icebergWarehouse);
+        }
         out.late.sinkTo(sink(c.bootstrap, c.lateTopic,
                 (SerializationSchema<RawPoint>) Json::rawPoint,
                 (SerializationSchema<RawPoint>) p -> p.seriesId.getBytes(StandardCharsets.UTF_8)))
@@ -72,8 +78,8 @@ public final class CalmJob {
                         .setKeySerializationSchema(key)
                         .setValueSerializationSchema(value)
                         .build())
-                // At-least-once; the scorer dedups on (run_id, series_id, ts). Exactly-once
-                // arrives with the Iceberg sink.
+                // At-least-once: after a restore the scorer sees repeats and dedups on
+                // (run_id, series_id, ts). The Iceberg table is the exactly-once copy.
                 .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
                 .build();
     }

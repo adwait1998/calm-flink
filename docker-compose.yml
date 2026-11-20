@@ -6,18 +6,27 @@ x-flink-common: &flink-common
   image: flink:1.20.5-java17
   extra_hosts:
     - "host.docker.internal:host-gateway"
+  environment: &flink-env
+    # Hadoop client jars copied by the Maven build (needed by the Iceberg sink); Flink's
+    # scripts, the `flink` CLI included, add HADOOP_CLASSPATH to every JVM's classpath.
+    HADOOP_CLASSPATH: /opt/hadoop-lib/*
   volumes:
     - ./flink/target:/opt/calm-jobs:ro
+    - ./flink/target/hadoop-lib:/opt/hadoop-lib:ro
     - flink-checkpoints:/checkpoints
+    # calm.scores Iceberg warehouse (D-22). A named volume, like the checkpoints: Windows bind
+    # mounts emulate Unix ownership, and Flink's non-root "flink" user could not write there.
+    - iceberg-warehouse:/warehouse
 
 services:
   # Named volumes are created root-owned; Flink runs as uid 9999 ("flink").
   checkpoints-init:
     image: flink:1.20.5-java17
     user: root
-    entrypoint: ["bash", "-c", "chown -R 9999:9999 /checkpoints"]
+    entrypoint: ["bash", "-c", "chown -R 9999:9999 /checkpoints /warehouse"]
     volumes:
       - flink-checkpoints:/checkpoints
+      - iceberg-warehouse:/warehouse
 
   redpanda:
     image: redpandadata/redpanda:v26.2.6
@@ -49,6 +58,7 @@ services:
     ports:
       - "8081:8081"
     environment:
+      <<: *flink-env
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         jobmanager.memory.process.size: 1024m
@@ -73,6 +83,7 @@ services:
       jobmanager:
         condition: service_healthy
     environment:
+      <<: *flink-env
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 2
@@ -102,5 +113,17 @@ services:
     ports:
       - "3000:3000"
 
+  # On demand only (profile "tools"): reads calm.scores with pyiceberg. See infra/scorer/Dockerfile.
+  scorer:
+    profiles: ["tools"]
+    build: ./infra/scorer
+    image: calm-scorer:local
+    volumes:
+      - ./bench:/repo/bench:ro
+      - ./data:/repo/data:ro
+      - ./runs:/repo/runs
+      - iceberg-warehouse:/warehouse:ro
+
 volumes:
   flink-checkpoints:
+  iceberg-warehouse:

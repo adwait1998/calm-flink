@@ -12,7 +12,8 @@ param(
     [switch]$DumpMetrics,
     [switch]$SkipBuild,
     [switch]$SkipTests,
-    [switch]$KeepModelServer
+    [switch]$KeepModelServer,
+    [switch]$NoIceberg               # skip the calm.scores Iceberg sink and its check
 )
 $ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -155,9 +156,13 @@ try {
         ForEach-Object { Log "cancelling leftover job $($_.id)"; Invoke-RestMethod -Method Patch "http://localhost:8081/jobs/$($_.id)?mode=cancel" | Out-Null }
 } catch { Log "could not list jobs: $_" }
 $startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - 60000
-$sub = Capture "docker" @("compose", "exec", "-T", "jobmanager", "flink", "run", "-d", "/opt/calm-jobs/calm-job.jar",
-                          "--run-id", $RunId, "--bootstrap", "redpanda:9092",
-                          "--model-server", "http://host.docker.internal:8000", "--start-ms", "$startMs")
+# As "flink", not root (docker exec's default): main() creates the Iceberg table, and the
+# TaskManager, which runs as flink, must be able to write into its directories.
+$jobArgs = @("compose", "exec", "-T", "--user", "flink", "jobmanager", "flink", "run", "-d", "/opt/calm-jobs/calm-job.jar",
+             "--run-id", $RunId, "--bootstrap", "redpanda:9092",
+             "--model-server", "http://host.docker.internal:8000", "--start-ms", "$startMs")
+if (-not $NoIceberg) { $jobArgs += @("--iceberg-warehouse", "file:///warehouse") }
+$sub = Capture "docker" $jobArgs
 if ($sub -notmatch "JobID ([0-9a-f]{32})") { Fail "job-submit" }
 $jobId = $Matches[1]
 Log "job $jobId submitted"
@@ -206,6 +211,14 @@ $scoreArgs = @("-m", "calm_bench", "pipeline-auc", "--set", $Set, "--run-id", $R
 if ($LateFraction -gt 0) { $scoreArgs += "--check-late" }
 $rc = Run $py $scoreArgs
 $scoreRc = $rc
+if (-not $NoIceberg) {
+    # Same check against the exactly-once Iceberg copy, read through its metadata (uncommitted files
+    # from a failed attempt are invisible). Runs in the scorer container: the table's paths are /warehouse/...
+    $iceRc = Run "docker" @("compose", "run", "--rm", "scorer", "pipeline-auc", "--source", "iceberg",
+                            "--set", $Set, "--run-id", $RunId)
+    Log "iceberg check exit code: $iceRc (0 = AUC exact or near and no duplicate rows)"
+    if ($scoreRc -eq 0 -and $iceRc -ne 0) { $scoreRc = 10 + $iceRc }
+}
 if ($DumpMetrics) {
     try {
         $names = (Invoke-RestMethod "http://localhost:9090/api/v1/label/__name__/values").data |

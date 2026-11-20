@@ -11,6 +11,12 @@ phase until the current one's criteria pass.
 
 ## Updates since the plan was written (2026-10-25)
 
+- **Phase 1 done (2026-11-20).** Results and acceptance table: `docs/phase1-results.md`.
+  Changes from §5: no MinIO or REST catalog; `calm.scores` is a path-based Iceberg table in
+  a Docker volume and is read by a pyiceberg scorer container (D-22). Phase 1 AUC is computed
+  from both Kafka and Iceberg. Throughput is about 4,500 points/s, limited by the model
+  server's batch cycle rather than GPU time; revisit before Phase 4.
+
 - **TimesFM package pin.** `timesfm` 2.x/3.x (current on PyPI) only load TimesFM 2.5/3.
   Use `timesfm==1.3.0` (Python 3.10–3.11) for `google/timesfm-1.0-200m-pytorch`. It also
   ships `finetuning/finetuning_torch.py` (`TimesFMFinetuner`), used for Phase 3. Import

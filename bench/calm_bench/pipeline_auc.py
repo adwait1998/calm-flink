@@ -179,9 +179,14 @@ def score_series(series: Series, recs: dict[int, dict], baseline: dict | None,
     return row
 
 
-def report(rows: list[dict], run_id: str) -> str:
-    L = [f"# Phase 1: pipeline vs. Phase 0 (run `{run_id}`)", "",
-         f"Pipeline AUC (`{DEFAULT_VARIANT}`) on each 20% hold-out, recomputed from `anomaly.scores`, "
+SOURCES = {"kafka": ("`anomaly.scores` (Kafka)", "at-least-once"),
+           "iceberg": ("`calm.scores` (Iceberg)", "exactly-once")}
+
+
+def report(rows: list[dict], run_id: str, source: str = "kafka") -> str:
+    where, guarantee = SOURCES[source]
+    L = [f"# Phase 1: pipeline vs. Phase 0 (run `{run_id}`, {where})", "",
+         f"Pipeline AUC (`{DEFAULT_VARIANT}`) on each 20% hold-out, recomputed from {where}, "
          f"vs. the static baseline in `runs/baseline`. Exact = |Δ| ≤ {EXACT_TOL:g}; near = ≤ {NEAR_TOL:g}.", "",
          "| Series | Pipeline AUC | Phase 0 AUC | Δ | Verdict | Missing | max|actual − data| | max|Java − Python score| |",
          "|---|---|---|---|---|---|---|---|"]
@@ -193,7 +198,7 @@ def report(rows: list[dict], run_id: str) -> str:
                  f"{r.get('delta', float('nan')):+.2e} | {r.get('verdict', '—')} | {r['missing']} | "
                  f"{r['actual_max_abs_diff']:.2e} | {r['java_vs_python_score_max_abs_diff']:.2e} |")
     if any("records" in r for r in rows):
-        L += ["", "### Delivery (`anomaly.scores`, at-least-once)", "",
+        L += ["", f"### Delivery ({where}, {guarantee})", "",
               "Records read for the run, how many repeated an earlier (series, ts), and the largest "
               "difference between a repeat and the first copy (0 = the restored job recomputed the same values).", "",
               "| Series | Records read | Duplicates | max|duplicate − first| |", "|---|---|---|---|"]
@@ -224,11 +229,17 @@ def report(rows: list[dict], run_id: str) -> str:
 
 def run_check(series: list[Series], run_id: str, bootstrap: str, baseline_dir: Path,
               out_dir: Path, timeout_s: float = 900, idle_s: float = 120, stride: int = 128,
-              check_late: bool = False) -> list[dict]:
+              check_late: bool = False, source: str = "kafka", warehouse: str = "/warehouse") -> list[dict]:
     expected = {s.name: expected_count(len(s), stride) for s in series}
-    print(f"waiting for {sum(expected.values()):,} scored points from {len(series)} series")
+    print(f"waiting for {sum(expected.values()):,} scored points from {len(series)} series ({source})")
     stats: dict[str, dict] = {}
-    got = collect(bootstrap, run_id, expected, timeout_s=timeout_s, idle_s=idle_s, stats=stats)
+    if source == "iceberg":
+        from . import iceberg_scores
+        table = iceberg_scores.table_dir(warehouse)
+        got = iceberg_scores.collect(table, run_id, expected, timeout_s=min(timeout_s, 300), stats=stats)
+        print("calm.scores current snapshot:", iceberg_scores.snapshot_summary(table))
+    else:
+        got = collect(bootstrap, run_id, expected, timeout_s=timeout_s, idle_s=idle_s, stats=stats)
     late = collect_late(bootstrap, run_id) if check_late else {}
     rows = []
     for s in series:
@@ -240,8 +251,9 @@ def run_check(series: list[Series], run_id: str, bootstrap: str, baseline_dir: P
         row.update(stats.get(s.name, {"records": 0, "duplicates": 0, "dup_max_abs_diff": 0.0}))
         rows.append(row)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "result.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
-    text = report(rows, run_id)
-    (out_dir / "compare.md").write_text(text, encoding="utf-8")
+    suffix = "" if source == "kafka" else f"-{source}"
+    (out_dir / f"result{suffix}.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    text = report(rows, run_id, source)
+    (out_dir / f"compare{suffix}.md").write_text(text, encoding="utf-8")
     print(text)
     return rows

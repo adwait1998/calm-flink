@@ -15,6 +15,8 @@
     <flink.version>1.20.5</flink.version>
     <kafka.connector.version>3.4.0-1.20</kafka.connector.version>
     <jackson.version>2.17.2</jackson.version>
+    <iceberg.version>1.12.0</iceberg.version>
+    <hadoop.version>3.4.1</hadoop.version>
     <junit.version>5.10.2</junit.version>
     <log4j.version>2.24.1</log4j.version>
   </properties>
@@ -48,7 +50,44 @@
       <scope>provided</scope>
     </dependency>
 
+    <dependency>
+      <!-- RowData, InternalTypeInfo: in the Flink image's lib/ (flink-table-api-java-uber, flink-table-runtime) -->
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-table-api-java-bridge</artifactId>
+      <version>${flink.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-table-runtime</artifactId>
+      <version>${flink.version}</version>
+      <scope>provided</scope>
+    </dependency>
+
     <!-- Bundled into the job jar -->
+    <dependency>
+      <!-- calm.scores sink (already shaded: its own Parquet, Avro, Jackson, Guava) -->
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-flink-runtime-1.20</artifactId>
+      <version>${iceberg.version}</version>
+    </dependency>
+    <dependency>
+      <!-- Iceberg's Flink module needs Hadoop's Configuration and FileSystem even for a local
+           warehouse, and the Flink image ships no Hadoop. Not bundled: Flink's documented way is
+           Hadoop on its own classpath (HADOOP_CLASSPATH). The build copies these shaded client jars
+           to target/hadoop-lib, which docker-compose mounts and puts on HADOOP_CLASSPATH. Bundled in
+           the job jar, Hadoop's shutdown hook fails once Flink closes the user classloader. -->
+      <groupId>org.apache.hadoop</groupId>
+      <artifactId>hadoop-client-api</artifactId>
+      <version>${hadoop.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.hadoop</groupId>
+      <artifactId>hadoop-client-runtime</artifactId>
+      <version>${hadoop.version}</version>
+      <scope>provided</scope>
+    </dependency>
     <dependency>
       <!-- DeliveryGuarantee etc.; Flink loads org.apache.flink.* parent-first, so a copy in
            flink-dist wins if present and this one is used otherwise -->
@@ -136,6 +175,24 @@
             --add-opens=java.sql/java.sql=ALL-UNNAMED
           </argLine>
         </configuration>
+      </plugin>
+      <plugin>
+        <!-- target/hadoop-lib: Hadoop client jars for the Flink containers' HADOOP_CLASSPATH -->
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>3.8.1</version>
+        <executions>
+          <execution>
+            <id>hadoop-lib</id>
+            <phase>package</phase>
+            <goals><goal>copy-dependencies</goal></goals>
+            <configuration>
+              <outputDirectory>${project.build.directory}/hadoop-lib</outputDirectory>
+              <includeScope>provided</includeScope>
+              <includeGroupIds>org.apache.hadoop,commons-logging</includeGroupIds>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

@@ -18,7 +18,7 @@ implementation, with every place the paper is underspecified logged in
 | Phase | What | State |
 |---|---|---|
 | 0 | Benchmark harness + static TimesFM baseline (no streaming) | **done**: reproduces the paper's baseline ([results](docs/phase0-results.md)) |
-| 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference) | mostly done: reproduces Phase 0 exactly, survives late data and a TaskManager kill, Grafana dashboard ([results](docs/phase1-results.md)); Iceberg exactly-once sink to go |
+| 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference, Iceberg) | **done**: reproduces Phase 0 exactly, survives late data and a TaskManager kill with exactly-once Iceberg output ([results](docs/phase1-results.md)) |
 | 2 | LLM judge with delayed judgment, cache and budget cap | not started |
 | 3 | Closed loop: batching, fine-tune worker, in-flight model swap | not started |
 | 4 | Full benchmark run | not started |
@@ -39,8 +39,10 @@ intervals) through Redpanda and a Flink job that buffers, windows, gap-fills and
 TimesFM model server asynchronously gives the same hold-out AUC as Phase 0 to the last bit
 (Δ = 0), with the Java scorer matching the Python one exactly. With 1% of points arriving
 after their window fired, they go to a side output and AUC moves by at most 7×10⁻⁴. Killing the
-TaskManager mid-stream, the job restores from its last checkpoint and still gives Δ = 0; the
-6,912 scores it re-emits to the at-least-once Kafka sink are bit-identical to the originals.
+TaskManager mid-stream, the job restores from its last checkpoint and still gives Δ = 0. The
+at-least-once Kafka sink re-emits thousands of scores (all bit-identical to the originals); the
+Iceberg table `calm.scores`, written through Iceberg's checkpoint-aligned Flink committer, has
+exactly one row per point.
 
 ![Grafana: the TaskManager-kill run, drain of the Kafka backlog after the restore](docs/img/phase1-dashboard-tmkill.png)
 
@@ -64,6 +66,9 @@ under `E:\DevCache` (`scripts\env.ps1`).
 Phase 1 also needs Docker Desktop (WSL 2 backend). The stack is Redpanda, a Flink 1.20
 JobManager and TaskManager, Prometheus and Grafana (`docker-compose.yml`); the model server
 runs natively so it can use the GPU, and containers reach it at `host.docker.internal:8000`.
+Scores land in Kafka (`anomaly.scores`) and in the Iceberg table `calm.scores` (Docker volume
+`iceberg-warehouse`), which the `scorer` container reads:
+`docker compose run --rm scorer pipeline-auc --source iceberg --set WSD_94 --run-id <run>`.
 
 Manual Phase 0, in any Python 3.10/3.11 environment:
 

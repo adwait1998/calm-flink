@@ -15,7 +15,17 @@ foreach ($p in $targets) {
     Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
 }
 if (-not $targets) { Log "nothing to stop" }
-Set-Content -Path (Join-Path $repo "runs\logs\phase1-tmkill-status.txt") -Value "FAILED docker-desktop-crashed $(Get-Date -Format s)" -Encoding UTF8
+# Cancel the run's Flink job too (dev cluster: every running job belongs to a Phase 1 run)
+try {
+    (Invoke-RestMethod "http://localhost:8081/jobs" -TimeoutSec 5).jobs | Where-Object { $_.status -in @("RUNNING", "RESTARTING", "CREATED") } |
+        ForEach-Object { Log "cancelling flink job $($_.id)"; Invoke-RestMethod -Method Patch "http://localhost:8081/jobs/$($_.id)?mode=cancel" | Out-Null }
+} catch { Log "flink not reachable: $_" }
+foreach ($f in Get-ChildItem (Join-Path $repo "runs\logs") -Filter "phase1*-status.txt") {
+    if ((Get-Content $f.FullName -Raw) -match "^\W*RUNNING") {
+        Set-Content -Path $f.FullName -Value "STOPPED by stop-phase1 $(Get-Date -Format s)" -Encoding UTF8
+        Log "marked $($f.Name) stopped"
+    }
+}
 
 $os = Get-CimInstance Win32_OperatingSystem
 Log ("ram total_gb={0:N1} free_gb={1:N1}" -f ($os.TotalVisibleMemorySize/1MB), ($os.FreePhysicalMemory/1MB))
