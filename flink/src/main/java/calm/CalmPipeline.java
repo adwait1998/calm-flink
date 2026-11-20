@@ -1,13 +1,21 @@
 package calm;
 
+import calm.model.AnomalyCandidate;
+import calm.model.CleanPoint;
 import calm.model.ForecastedWindow;
+import calm.model.JudgeRequest;
 import calm.model.RawPoint;
 import calm.model.ScoredPoint;
+import calm.model.Verdict;
 import calm.model.Window;
 import calm.ops.AnomalyScoreFunction;
+import calm.ops.DelayedJudgeFunction;
 import calm.ops.ForecastAsyncFunction;
 import calm.ops.ForecastClient;
+import calm.ops.JudgeAsyncFunction;
+import calm.ops.JudgeClient;
 import calm.ops.OrderedBufferFunction;
+import calm.ops.RouteVerdictFunction;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.streaming.api.datastream.AsyncDataStream;
 import org.apache.flink.streaming.api.datastream.DataStream;
@@ -17,8 +25,9 @@ import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
 /**
- * The Phase 1 job graph, independent of Kafka so tests can drive it from a collection:
- * ordered buffer -> async forecast -> score.
+ * The job graph, independent of Kafka so tests can drive it from a collection:
+ * ordered buffer -> async forecast -> score (Phase 1) -> delayed judgment -> async LLM judge ->
+ * KEEP/REMOVE routing (Phase 2, when a judge client is given).
  */
 public final class CalmPipeline {
     private CalmPipeline() {}
@@ -28,11 +37,19 @@ public final class CalmPipeline {
         public final DataStream<ScoredPoint> scored;
         public final DataStream<RawPoint> late;
         public final DataStream<ForecastedWindow> failed;
+        /** Phase 2 (null without a judge): every judged point, its KEEP points, the cleaned values. */
+        public final DataStream<Verdict> verdicts;
+        public final DataStream<CleanPoint> keep;
+        public final DataStream<CleanPoint> cleaned;
 
-        Outputs(DataStream<ScoredPoint> scored, DataStream<RawPoint> late, DataStream<ForecastedWindow> failed) {
+        Outputs(DataStream<ScoredPoint> scored, DataStream<RawPoint> late, DataStream<ForecastedWindow> failed,
+                DataStream<Verdict> verdicts, DataStream<CleanPoint> keep, DataStream<CleanPoint> cleaned) {
             this.scored = scored;
             this.late = late;
             this.failed = failed;
+            this.verdicts = verdicts;
+            this.keep = keep;
+            this.cleaned = cleaned;
         }
     }
 
@@ -48,8 +65,14 @@ public final class CalmPipeline {
         return c.idleSeconds > 0 ? s.withIdleness(Duration.ofSeconds(c.idleSeconds)) : s;
     }
 
-    /** {@code points} must already carry timestamps and watermarks from {@link #watermarks}. */
+    /** Phase 1 graph (no judge). */
     public static Outputs build(DataStream<RawPoint> points, PipelineConfig c, ForecastClient client) {
+        return build(points, c, client, null);
+    }
+
+    /** {@code points} must already carry timestamps and watermarks from {@link #watermarks}. */
+    public static Outputs build(DataStream<RawPoint> points, PipelineConfig c, ForecastClient client,
+                                JudgeClient judge) {
         final String runId = c.runId;
         DataStream<RawPoint> mine = points
                 .filter(p -> runId.equals(p.runId) && !p.eos)
@@ -69,12 +92,34 @@ public final class CalmPipeline {
                 .uid("forecast");
 
         SingleOutputStreamOperator<ScoredPoint> scored = forecasted
-                .process(new AnomalyScoreFunction(c.stride))
+                .process(new AnomalyScoreFunction(c.stride, judge == null ? 0 : c.judgeContext))
                 .name("score")
                 .uid("score");
+        DataStream<RawPoint> late = windows.getSideOutput(OrderedBufferFunction.LATE);
+        DataStream<ForecastedWindow> failed = scored.getSideOutput(AnomalyScoreFunction.FAILED);
+        if (judge == null) {
+            return new Outputs(scored, late, failed, null, null, null);
+        }
 
-        return new Outputs(scored,
-                windows.getSideOutput(OrderedBufferFunction.LATE),
-                scored.getSideOutput(AnomalyScoreFunction.FAILED));
+        DataStream<AnomalyCandidate> candidates = scored.getSideOutput(AnomalyScoreFunction.CANDIDATES);
+        DataStream<JudgeRequest> requests = candidates
+                .keyBy(a -> a.seriesId)
+                .connect(scored.keyBy(p -> p.seriesId))
+                .process(new DelayedJudgeFunction(c.judgeContext, c.horizon, c.stride, c.interval))
+                .name("delayed-judgment")
+                .uid("delayed-judgment");
+        DataStream<Verdict> judged = AsyncDataStream.unorderedWait(
+                        requests,
+                        new JudgeAsyncFunction(judge, c.judgeRetries, c.backoffMs),
+                        c.judgeTimeoutMs, TimeUnit.MILLISECONDS, c.judgeCapacity)
+                .name("judge")
+                .uid("judge");
+        SingleOutputStreamOperator<Verdict> routed = judged
+                .process(new RouteVerdictFunction())
+                .name("route-verdicts")
+                .uid("route-verdicts");
+        return new Outputs(scored, late, failed, routed,
+                routed.getSideOutput(RouteVerdictFunction.KEEP),
+                routed.getSideOutput(RouteVerdictFunction.CLEANED));
     }
 }

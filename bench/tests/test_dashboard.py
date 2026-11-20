@@ -32,3 +32,12 @@ def test_structure_errors_catch_overlap_and_missing_queries():
     errs = " ".join(structure_errors(d))
     assert "duplicate panel id" in errs and "overlaps a" in errs
     assert "not the provisioned Prometheus" in errs and "no queries" in errs
+
+
+def test_phase2_panels_are_optional_and_others_are_not():
+    from calm_bench.dashboard_check import failed
+    d = json.loads(DASH.read_text(encoding="utf-8"))
+    rows = {(t, ref): row for t, ref, _, row in iter_targets(d, with_row=True)}
+    assert "(Phase 2)" in rows[("Judge latency", "A")] and "(Phase 2)" not in rows[("Forecast latency", "A")]
+    assert not failed({"panel": "Judge spend", "error": "", "points": 0, "optional": True})
+    assert failed({"panel": "Records in", "error": "", "points": 0, "optional": False})

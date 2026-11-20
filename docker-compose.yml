@@ -113,6 +113,28 @@ services:
     ports:
       - "3000:3000"
 
+  # Phase 2 LLM judge (profile "judge"). ANTHROPIC_API_KEY comes from .env (never committed);
+  # CALM_JUDGE_LLM=heuristic runs a free stand-in for plumbing tests. Verdict cache in a volume.
+  judge:
+    profiles: ["judge"]
+    build: ./judge
+    image: calm-judge:local
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CALM_JUDGE_LLM: ${CALM_JUDGE_LLM:-anthropic}
+      CALM_JUDGE_CACHE: /data/judge-cache.sqlite
+    volumes:
+      - judge-cache:/data
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   # On demand only (profile "tools"): reads calm.scores with pyiceberg. See infra/scorer/Dockerfile.
   scorer:
     profiles: ["tools"]
@@ -127,3 +149,4 @@ services:
 volumes:
   flink-checkpoints:
   iceberg-warehouse:
+  judge-cache:

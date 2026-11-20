@@ -36,7 +36,7 @@ if (-not $ok) {
 
 # 2. Time range of the last run, from its status file (run id = start time, DONE line = end time)
 $txt = Get-Content (Join-Path $logDir "$FromStatus-status.txt") -Raw -ErrorAction SilentlyContinue
-if ($txt -notmatch "run=p1-(\d{8}-\d{6}) (\S+)") { Log "no finished run in $FromStatus-status.txt"; Set-Content -Path $status -Value "FAILED no-run" -Encoding UTF8; exit 2 }
+if ($txt -notmatch "run=p\d-(\d{8}-\d{6}) (\S+)") { Log "no finished run in $FromStatus-status.txt"; Set-Content -Path $status -Value "FAILED no-run" -Encoding UTF8; exit 2 }
 $t0 = [datetime]::ParseExact($Matches[1], "yyyyMMdd-HHmmss", $null).AddMinutes(-1)
 $t1 = [datetime]::Parse($Matches[2]).AddMinutes(1)
 $fromMs = ([DateTimeOffset]$t0).ToUnixTimeMilliseconds(); $toMs = ([DateTimeOffset]$t1).ToUnixTimeMilliseconds()

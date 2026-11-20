@@ -2,7 +2,9 @@ package calm;
 
 import calm.model.RawPoint;
 import calm.model.ScoredPoint;
+import calm.model.Verdict;
 import calm.ops.HttpForecastClient;
+import calm.ops.HttpJudgeClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -31,6 +33,7 @@ class CalmPipelineMiniClusterTest {
     static final ObjectMapper M = new ObjectMapper();
     HttpServer server;
     final AtomicInteger requests = new AtomicInteger();
+    final AtomicInteger judgeRequests = new AtomicInteger();
     volatile boolean fail = false;
 
     @BeforeEach
@@ -67,6 +70,26 @@ class CalmPipelineMiniClusterTest {
                 os.write(body);
             }
         });
+        server.createContext("/judge", ex -> {
+            judgeRequests.incrementAndGet();
+            JsonNode req = M.readTree(ex.getRequestBody());
+            ObjectNode r = M.createObjectNode();
+            long ts = req.get("ts").asLong();
+            r.put("decision", ts % 2 == 0 ? "KEEP" : "REMOVE");
+            r.put("confidence", 0.9);
+            r.put("reasoning", "fake");
+            r.put("cache_hit", false);
+            r.put("before_count", req.get("before").size());
+            r.put("after_count", req.get("after").size());
+            r.put("model", "fake");
+            r.put("prompt_version", "v1");
+            byte[] body = r.toString().getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, body.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(body);
+            }
+        });
         server.start();
     }
 
@@ -96,6 +119,44 @@ class CalmPipelineMiniClusterTest {
             it.forEachRemaining(got::add);
         }
         return got;
+    }
+
+    @SuppressWarnings("deprecation")
+    List<Verdict> runJudged(List<RawPoint> input) throws Exception {
+        PipelineConfig c = config();
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.createLocalEnvironment(1);
+        DataStream<RawPoint> pts = env.fromCollection(input).assignTimestampsAndWatermarks(CalmPipeline.watermarks(c));
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        CalmPipeline.Outputs out = CalmPipeline.build(pts, c, new HttpForecastClient(url, 10_000),
+                new HttpJudgeClient(url, 10_000));
+        List<Verdict> got = new ArrayList<>();
+        try (CloseableIterator<Verdict> it = out.verdicts.executeAndCollect()) {
+            it.forEachRemaining(got::add);
+        }
+        return got;
+    }
+
+    @Test
+    void everyFlaggedPointIsJudgedOnceWithItsContext() throws Exception {
+        List<RawPoint> in = series("a", 1000, "r1");
+        Map<Long, ScoredPoint> flagged = new TreeMap<>();
+        for (ScoredPoint p : run(in)) {
+            if (p.isAnomaly) flagged.put(p.ts, p);
+        }
+        assertTrue(flagged.size() > 50, "test needs anomalies, got " + flagged.size());
+        List<Verdict> verdicts = runJudged(in);
+        Map<Long, Verdict> byTs = new TreeMap<>();
+        for (Verdict v : verdicts) {
+            assertNull(byTs.put(v.ts, v), "judged twice: " + v.ts);
+        }
+        assertEquals(flagged.keySet(), byTs.keySet());
+        assertEquals(flagged.size(), judgeRequests.get());
+        for (Verdict v : byTs.values()) {
+            assertEquals(Math.min(25L, 999 - v.ts), v.afterCount, "after-points for ts " + v.ts);
+            assertEquals(25, v.beforeCount);
+            assertEquals(v.ts % 2 == 0 ? Verdict.KEEP : Verdict.REMOVE, v.decision);
+            assertEquals(flagged.get(v.ts).actual, v.actual, 0.0);
+        }
     }
 
     static List<RawPoint> series(String id, int n, String runId) {

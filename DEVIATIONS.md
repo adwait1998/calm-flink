@@ -64,10 +64,15 @@ references are to that version.
   `TimesFMFinetuner` from `timesfm==1.3.0`.
 
 ## D-07 — Judge model (Phase 2)
-- **Paper:** Gemini 1.5 Flash.
-- **Chosen:** Claude Haiku (current Haiku model at run time; exact model id
-  recorded in every run manifest), temperature 0, max_tokens 400, JSON output
-  with a strict parser.
+- **Paper:** Gemini 1.5 Flash; no generation settings reported.
+- **Chosen:** Claude Haiku 5.5 (`claude-haiku-5-5`, the current Haiku), recorded in every
+  verdict. Structured outputs (`output_config.format`, JSON schema with `reasoning_steps`,
+  `decision` enum, `confidence_score`) plus the strict parser and one "JSON only" retry the plan
+  asks for. `effort: low` and `max_tokens` 1024 (thinking tokens count against it).
+- **Changed from the plan (2026-11-20):** the plan said temperature 0. API version 2026-10-21
+  removed `temperature`/`top_p`/`top_k` and Haiku 5.5 rejects them, so the judge samples at the
+  default. Replays are still deterministic because every verdict is cached (D-24). Assistant
+  prefill is rejected too, hence structured outputs.
 - **Effect:** Different judge, different KEEP/REMOVE mix. Reported, not hidden.
 
 ## D-08 — Out-of-order simulation (Phase 1)
@@ -258,3 +263,39 @@ references are to that version.
   writer and not a production setup.
 - **Later:** an S3-compatible store (SeaweedFS or Garage) with a REST catalog (Apache Polaris
   or Lakekeeper) when Phase 3's model registry needs shared object storage anyway.
+
+## D-23 — Judge context and delayed judgment (Phase 2)
+- **Paper:** "a configurable number of data points" around the outlier; its worked example uses
+  25 before and 25 after; delayed judgment holds an anomaly near the end of a window until
+  "enough new data" has arrived, with a timer. The full prompt text is not published.
+- **Chosen:** 25 before and 25 after. The 25 before come from the window that scored the point
+  (its context), so they are always complete, even for early anomalies whose earlier points were
+  never scored. After-points the window lacks come from the next window's first 25 scored points.
+  A candidate is sent as soon as it has 25; otherwise an event-time timer fires at the end of the
+  window that holds ts + 25, when nothing more can arrive (the watermark passes the async forecast
+  operator only after every window before it), and it goes out with what it has, e.g. at the end of
+  the stream. `after_count` is recorded with every verdict.
+- **Per point:** every flagged point is judged on its own, as in the paper, including each point of
+  a run of consecutive flagged points (WSD_94's first 80%: 1,237 points in 391 runs, the longest 85).
+- **Prompt:** `judge/calm_judge/prompt_v1.md` follows the paper's five parts (persona, outlier
+  details, surrounding data, mean/std before and after, KEEP/REMOVE task with JSON answer); the
+  wording is ours. "Predicted value" is TimesFM's point forecast; "bounds" is the IQR band (D-03).
+
+## D-24 — Judge cache, budget and rate (Phase 2)
+- **Cache key:** SHA-256 of model id, prompt version and the rendered prompt. The prompt renders
+  every number with six significant digits (not six decimal places: the series' scales differ by
+  orders of magnitude), so it is a canonical form of the inputs. The run id is not in the key, so
+  a second run over the same data makes no LLM calls. Two unparseable answers are cached too (as
+  REMOVE, confidence 0), so a replay is identical; failed calls and budget refusals are not.
+- **Budget:** per run, `CALM_JUDGE_MAX_USD` (default $5) and optional `CALM_JUDGE_MAX_CALLS`.
+  Each call reserves its worst-case cost (estimated prompt tokens + `max_tokens` of output)
+  before it starts, so concurrent calls cannot overshoot; it then settles at the cost the API
+  reports. Prices are in `judge/calm_judge/budget.py` (Haiku 5.5: $0.10 / $0.50 per million
+  tokens, prompts under 100K tokens). Over the cap a point gets REMOVE with `budget_exhausted`.
+- **Rate:** at most `CALM_JUDGE_RPM` calls per minute (default 50, API tier 1), 8 at a time; the
+  SDK retries 429/5xx with backoff. Flink allows 512 judge requests in flight and waits up to
+  30 minutes for each. When flagged points are dense the judge back-pressures the whole job; with
+  the judge on, checkpoints are unaligned so they keep completing, and up to 5 failures in a row
+  are tolerated.
+- **Failures:** a judge that cannot be reached, a refusal, or an exhausted budget all give REMOVE
+  with a flag (`judge_failed`, `refused`, `budget_exhausted`), never a stalled stream.

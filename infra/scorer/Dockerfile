@@ -3,7 +3,7 @@
 # mounted from the repo (PYTHONPATH), so code changes need no rebuild.
 #   docker compose run --rm scorer pipeline-auc --source iceberg --set WSD_94 --run-id <run>
 FROM python:3.11-slim
-RUN pip install --no-cache-dir "numpy>=1.26" "pandas>=2.0" "scikit-learn>=1.3" "pyiceberg[pyarrow]==0.12.0"
+RUN pip install --no-cache-dir "numpy>=1.26" "pandas>=2.0" "scikit-learn>=1.3" "pyiceberg[pyarrow]==0.12.0" "matplotlib>=3.8"
 ENV PYTHONPATH=/repo/bench \
     CALM_ROOT=/repo \
     PYTHONUNBUFFERED=1 \

@@ -27,6 +27,17 @@ public class PipelineConfig implements Serializable {
     public long backoffMs = 500;
     public long checkpointMs = 10_000;
     public String icebergWarehouse = "";  // e.g. file:///warehouse; empty = no Iceberg sink
+    // Phase 2: LLM judge (empty URL = no judge)
+    public String judgeUrl = "";
+    public String verdictTopic = "judge.verdicts";
+    public int judgeContext = 25;          // points before and after a flagged point (paper §3.5 example)
+    public int judgeCapacity = 512;        // judge requests in flight; the judge queues behind its API rate limit
+    public long judgeTimeoutMs = 1_800_000;
+    public long judgeRequestTimeoutMs = 900_000;
+    public int judgeRetries = 3;
+    // A slow judge back-pressures the whole job; unaligned checkpoints keep completing meanwhile.
+    public boolean unalignedCheckpoints = false;
+    public int tolerableCheckpointFailures = 5;
 
     public static PipelineConfig fromArgs(String[] args) {
         ParameterTool p = ParameterTool.fromArgs(args);
@@ -52,6 +63,15 @@ public class PipelineConfig implements Serializable {
         c.backoffMs = p.getLong("backoff-ms", c.backoffMs);
         c.checkpointMs = p.getLong("checkpoint-ms", c.checkpointMs);
         c.icebergWarehouse = p.get("iceberg-warehouse", c.icebergWarehouse);
+        c.judgeUrl = p.get("judge", c.judgeUrl);
+        c.verdictTopic = p.get("verdict-topic", c.verdictTopic);
+        c.judgeContext = p.getInt("judge-context", c.judgeContext);
+        c.judgeCapacity = p.getInt("judge-capacity", c.judgeCapacity);
+        c.judgeTimeoutMs = p.getLong("judge-timeout-ms", c.judgeTimeoutMs);
+        c.judgeRequestTimeoutMs = p.getLong("judge-request-timeout-ms", c.judgeRequestTimeoutMs);
+        c.judgeRetries = p.getInt("judge-retries", c.judgeRetries);
+        c.unalignedCheckpoints = p.getBoolean("unaligned-checkpoints", !c.judgeUrl.isEmpty());
+        c.tolerableCheckpointFailures = p.getInt("tolerable-checkpoint-failures", c.tolerableCheckpointFailures);
         return c;
     }
 }

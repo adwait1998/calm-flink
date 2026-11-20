@@ -75,6 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--late-fraction", type=float, default=0.0)
     r.add_argument("--speed", type=float, default=0.0, help="events/s; 0 = as fast as possible")
     r.add_argument("--seed", type=int, default=42)
+    r.add_argument("--portion", choices=("all", "train"), default="all",
+                   help="train = only the first 80%% (Phase 2: the judge works on the live stream)")
     pa = sub.add_parser("pipeline-auc", help="score a pipeline run and compare with Phase 0")
     pa.add_argument("--set", default="WSD_94")
     pa.add_argument("--run-id", required=True)
@@ -86,6 +88,21 @@ def main(argv: list[str] | None = None) -> int:
     pa.add_argument("--source", choices=("kafka", "iceberg"), default="kafka",
                     help="read anomaly.scores from Kafka, or the calm.scores Iceberg table")
     pa.add_argument("--warehouse", default="/warehouse", help="Iceberg warehouse path (--source iceberg)")
+    jr = sub.add_parser("judge-report", help="Phase 2: verdicts in calm.verdicts vs flagged points")
+    jr.add_argument("--run-id", required=True)
+    jr.add_argument("--warehouse", default="/warehouse")
+    jr.add_argument("--judge-url", default="http://judge:8001")
+    jr.add_argument("--timeout", type=float, default=3600)
+    sc = sub.add_parser("judge-spotcheck", help="Phase 2: plots of sampled verdicts for a hand check")
+    sc.add_argument("--set", default="WSD_94")
+    sc.add_argument("--run-id", required=True)
+    sc.add_argument("--n", type=int, default=20)
+    sc.add_argument("--seed", type=int, default=7)
+    sc.add_argument("--warehouse", default="/warehouse")
+    st = sub.add_parser("iceberg-stats", help="flagged points per series in calm.scores (judge workload)")
+    st.add_argument("--set", default="WSD_94")
+    st.add_argument("--run-id", required=True)
+    st.add_argument("--warehouse", default="/warehouse")
     dc = sub.add_parser("check-dashboard", help="run every Grafana panel query against Prometheus")
     dc.add_argument("--dashboard", type=Path, default=Path("infra/grafana/dashboards/calm-pipeline.json"))
     dc.add_argument("--prom", default="http://localhost:9090")
@@ -117,12 +134,16 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "replay":
         from .replay import ReplayConfig, replay
         series = [datasets.load_series(n) for n in datasets.resolve_set(a.set)]
+        if a.portion == "train":
+            from .split import split_index
+            series = [s.slice(0, split_index(len(s))) for s in series]
         cfg = ReplayConfig(max_lateness=a.max_lateness, late_fraction=a.late_fraction, seed=a.seed)
         info = replay(series, a.run_id, a.bootstrap, a.topic, cfg, a.speed)
         out = runs_dir() / "phase1" / a.run_id
         out.mkdir(parents=True, exist_ok=True)
         import json as _json
-        (out / "replay.json").write_text(_json.dumps({"set": a.set, **info, "config": vars(cfg)}, indent=1),
+        (out / "replay.json").write_text(_json.dumps({"set": a.set, "portion": a.portion, **info,
+                                                     "config": vars(cfg)}, indent=1),
                                          encoding="utf-8")
     elif a.cmd == "pipeline-auc":
         from .pipeline_auc import run_check
@@ -136,13 +157,35 @@ def main(argv: list[str] | None = None) -> int:
         if a.check_late:   # late points change windows by design; the on-time Δ is reported, not gated
             return 0 if all(r.get("status") == "ok" for r in rows) else 3
         return 0 if all(r.get("verdict") in ("exact", "near") for r in rows) else 3
+    elif a.cmd == "judge-report":
+        from .judge_report import run_report
+        s = run_report(a.run_id, a.warehouse, a.judge_url, runs_dir() / "phase2" / a.run_id, a.timeout)
+        ok = s["verdicts"] and not (s["missing"] or s["duplicates"] or s["unexpected"])
+        return 0 if ok else 7
+    elif a.cmd == "judge-spotcheck":
+        from .judge_spotcheck import spotcheck
+        series = {n: datasets.load_series(n) for n in datasets.resolve_set(a.set)}
+        spotcheck(series, a.run_id, a.warehouse, runs_dir() / "phase2" / a.run_id / "spotcheck", a.n, a.seed)
+    elif a.cmd == "iceberg-stats":
+        from . import iceberg_scores as ice
+        from .split import split_index
+        table = ice.table_dir(a.warehouse)
+        rows = ice.read_run(table, a.run_id, columns=("series_id", "ts", "score"))
+        print(f"| Series | n | Scored | Flagged | Flagged in first 80% | Flagged in hold-out | Events | Longest event |")
+        print("|---|---|---|---|---|---|---|---|")
+        for name in datasets.resolve_set(a.set):
+            s = datasets.load_series(name)
+            k = split_index(len(s))
+            st = ice.anomaly_stats([r for r in rows if r["series_id"] == name], int(s.ts[k]))
+            print(f"| {name} | {len(s):,} | {st['scored']:,} | {st['flagged']:,} | {st['flagged_train']:,} | "
+                  f"{st['flagged_test']:,} | {st['events']:,} | {st['longest_event']:,} |")
     elif a.cmd == "check-dashboard":
         import time as _time
-        from .dashboard_check import check, report as dash_report
+        from .dashboard_check import check, failed, report as dash_report
         end = _time.time()
         rows = check(a.dashboard, a.prom, end - a.minutes * 60, end)
         print(dash_report(rows))
-        return 0 if all(not r["error"] and (r["points"] or r["panel"] == "(structure)") for r in rows) else 4
+        return 4 if any(failed(r) for r in rows) else 0
     elif a.cmd == "compare":
         print(compare(a.run or runs_dir() / "baseline"))
     elif a.cmd == "phase0":

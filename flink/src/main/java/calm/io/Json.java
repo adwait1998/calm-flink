@@ -1,8 +1,11 @@
 package calm.io;
 
 import calm.model.ForecastedWindow;
+import calm.model.JudgeRequest;
 import calm.model.RawPoint;
 import calm.model.ScoredPoint;
+import calm.model.Verdict;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -76,6 +79,90 @@ public final class Json {
         n.put("series_id", f.window.seriesId);
         n.put("window_start", f.window.start);
         n.put("error", f.error);
+        return n.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** POST /judge body. Field names match judge/calm_judge/app.py JudgeRequest. */
+    public static byte[] judgeRequest(JudgeRequest r) {
+        ObjectNode n = MAPPER.createObjectNode();
+        n.put("run_id", r.runId);
+        n.put("series_id", r.seriesId);
+        n.put("ts", r.ts);
+        n.put("actual", r.actual);
+        n.put("predicted", r.predicted);
+        n.put("lo", r.lo);
+        n.put("hi", r.hi);
+        n.put("score", Double.isFinite(r.score) ? r.score : 0.0);
+        ArrayNode b = n.putArray("before");
+        for (double v : r.before) {
+            b.add(v);
+        }
+        ArrayNode a = n.putArray("after");
+        for (double v : r.after) {
+            a.add(v);
+        }
+        n.put("model_version", r.modelVersion == null ? "base" : r.modelVersion);
+        return n.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** The judge's response, merged with the request it answers. */
+    public static Verdict parseVerdict(String body, JudgeRequest r) {
+        try {
+            JsonNode n = MAPPER.readTree(body);
+            Verdict v = Verdict.base(r);
+            String d = n.path("decision").asText("");
+            v.decision = Verdict.KEEP.equals(d) ? Verdict.KEEP : Verdict.REMOVE;
+            v.confidence = n.path("confidence").asDouble(0.0);
+            v.reasoning = n.path("reasoning").asText("");
+            v.cacheHit = n.path("cache_hit").asBoolean(false);
+            v.parseFailed = n.path("parse_failed").asBoolean(false);
+            v.budgetExhausted = n.path("budget_exhausted").asBoolean(false);
+            v.judgeFailed = n.path("judge_failed").asBoolean(false);
+            v.refused = n.path("refused").asBoolean(false);
+            v.beforeCount = n.path("before_count").asInt(v.beforeCount);
+            v.afterCount = n.path("after_count").asInt(v.afterCount);
+            v.judgeModel = n.path("model").asText("");
+            v.promptVersion = n.path("prompt_version").asText("");
+            v.inputTokens = n.path("input_tokens").asLong(0);
+            v.outputTokens = n.path("output_tokens").asLong(0);
+            v.usd = n.path("usd").asDouble(0.0);
+            v.latencyMs = n.path("latency_ms").asLong(0);
+            v.error = n.path("error").isNull() ? "" : n.path("error").asText("");
+            return v;
+        } catch (Exception e) {
+            throw new IllegalStateException("bad judge response: " + e.getMessage(), e);
+        }
+    }
+
+    /** judge.verdicts record. */
+    public static byte[] verdict(Verdict v) {
+        ObjectNode n = MAPPER.createObjectNode();
+        n.put("run_id", v.runId);
+        n.put("series_id", v.seriesId);
+        n.put("ts", v.ts);
+        n.put("actual", v.actual);
+        n.put("predicted", v.predicted);
+        n.put("lo", v.lo);
+        n.put("hi", v.hi);
+        n.put("score", v.score);
+        n.put("decision", v.decision);
+        n.put("confidence", v.confidence);
+        n.put("reasoning", v.reasoning);
+        n.put("cache_hit", v.cacheHit);
+        n.put("parse_failed", v.parseFailed);
+        n.put("budget_exhausted", v.budgetExhausted);
+        n.put("judge_failed", v.judgeFailed);
+        n.put("refused", v.refused);
+        n.put("before_count", v.beforeCount);
+        n.put("after_count", v.afterCount);
+        n.put("judge_model", v.judgeModel);
+        n.put("prompt_version", v.promptVersion);
+        n.put("input_tokens", v.inputTokens);
+        n.put("output_tokens", v.outputTokens);
+        n.put("usd", v.usd);
+        n.put("judge_latency_ms", v.latencyMs);
+        n.put("model_version", v.modelVersion);
+        n.put("error", v.error);
         return n.toString().getBytes(StandardCharsets.UTF_8);
     }
 }

@@ -89,3 +89,22 @@ def collect(table: Path, run_id: str, expected: dict[str, int], timeout_s: float
             return got
         print(f"  calm.scores: {have:,} / {sum(expected.values()):,} rows committed for {run_id}")
         time.sleep(poll_s)
+
+
+def anomaly_stats(rows: list[dict], split_ts: int) -> dict:
+    """How much judge work a run's scores imply: flagged points before/after the split, and how
+    they cluster into events (runs of consecutive flagged timestamps)."""
+    rows = sorted(rows, key=lambda r: r["ts"])
+    flagged = [r["ts"] for r in rows if r.get("score", 0) > 0]
+    events, longest, prev, cur = 0, 0, None, 0
+    for t in flagged:
+        if prev is not None and t == prev + 1:
+            cur += 1
+        else:
+            events += 1
+            cur = 1
+        longest = max(longest, cur)
+        prev = t
+    train = sum(1 for t in flagged if t < split_ts)
+    return {"scored": len(rows), "flagged": len(flagged), "flagged_train": train,
+            "flagged_test": len(flagged) - train, "events": events, "longest_event": longest}

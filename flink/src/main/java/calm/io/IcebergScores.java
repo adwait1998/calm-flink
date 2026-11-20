@@ -8,31 +8,19 @@ import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.flink.FlinkSchemaUtil;
-import org.apache.iceberg.flink.TableLoader;
-import org.apache.iceberg.flink.sink.FlinkSink;
-import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.types.Types;
-
-import java.util.Map;
 
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 
 /**
  * The {@code calm.scores} Iceberg table: one row per scored point, committed exactly once per
- * Flink checkpoint. A path-based (Hadoop) table under the warehouse directory (D-22).
- *
- * <p>Exactly-once comes from Iceberg's Flink committer: writers close their data files at each
- * checkpoint and the committer adds them to the table only when the checkpoint completes, recording
- * the checkpoint id in the snapshot summary. After a failure the job restores the uncommitted file
- * list from state and skips checkpoints the table already holds, and files written after the last
- * checkpoint are never committed. Column names match the Kafka JSON ({@link Json#scoredPoint}).
+ * Flink checkpoint (see {@link IcebergTables}). Column names match the Kafka JSON
+ * ({@link Json#scoredPoint}).
  */
 public final class IcebergScores {
     private IcebergScores() {}
@@ -61,23 +49,12 @@ public final class IcebergScores {
 
     /** {@code <warehouse>/calm/scores}, e.g. file:///warehouse/calm/scores. */
     public static String tableLocation(String warehouse) {
-        String w = warehouse.endsWith("/") ? warehouse.substring(0, warehouse.length() - 1) : warehouse;
-        return w + "/calm/scores";
+        return IcebergTables.location(warehouse, "scores");
     }
 
-    /** Load the table, creating it on first use. Called from main(), before the job starts. */
+    /** Load the table, creating it on first use. */
     public static Table ensureTable(String location, Configuration conf) {
-        HadoopTables tables = new HadoopTables(conf);
-        if (tables.exists(location)) {
-            return tables.load(location);
-        }
-        Map<String, String> props = Map.of(
-                TableProperties.FORMAT_VERSION, "2",
-                TableProperties.PARQUET_COMPRESSION, "zstd",
-                // keep a few metadata versions instead of one per checkpoint forever
-                TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true",
-                TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "20");
-        return tables.create(SCHEMA, SPEC, props, location);
+        return IcebergTables.ensure(location, SCHEMA, SPEC, conf);
     }
 
     public static RowData toRow(ScoredPoint p) {
@@ -104,24 +81,10 @@ public final class IcebergScores {
     public static void sink(DataStream<ScoredPoint> scored, String warehouse) {
         Configuration conf = new Configuration();
         String location = tableLocation(warehouse);
-        // The first FileSystem call starts Hadoop's JVM shutdown hook, whose thread inherits the
-        // caller's context classloader. In the `flink run` client that is the job's classloader,
-        // which Flink closes before the JVM exits, so the hook would fail at exit ("Trying to
-        // access closed classloader"). Start Hadoop under its own classloader instead.
-        ClassLoader previous = Thread.currentThread().getContextClassLoader();
-        try {
-            Thread.currentThread().setContextClassLoader(Configuration.class.getClassLoader());
-            ensureTable(location, conf);
-        } finally {
-            Thread.currentThread().setContextClassLoader(previous);
-        }
+        ensureTable(location, conf);
         DataStream<RowData> rows = scored
                 .map(IcebergScores::toRow, InternalTypeInfo.of(ROW_TYPE))
                 .name("scores-to-rows").uid("scores-to-rows");
-        FlinkSink.forRowData(rows)
-                .tableLoader(TableLoader.fromHadoopTable(location, conf))
-                .distributionMode(DistributionMode.NONE)
-                .uidPrefix("sink-iceberg-scores")
-                .append();
+        IcebergTables.append(rows, location, conf, "sink-iceberg-scores");
     }
 }

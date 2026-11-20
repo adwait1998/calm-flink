@@ -11,17 +11,24 @@ import urllib.request
 from pathlib import Path
 
 
-def iter_targets(dashboard: dict):
-    """(panel title, refId, expr) for every query, including panels nested in collapsed rows."""
-    def walk(panels):
-        for p in panels:
-            if p.get("type") == "row":
-                yield from walk(p.get("panels", []))
-                continue
-            for t in p.get("targets", []):
+OPTIONAL_ROW_MARK = "(Phase 2)"   # panels under such a row only have data when that phase ran
+
+
+def iter_targets(dashboard: dict, with_row: bool = False):
+    """(panel title, refId, expr[, row title]) for every query, including panels nested in
+    collapsed rows. Open rows own the panels that follow them in the list."""
+    row = ""
+    for p in dashboard.get("panels", []):
+        if p.get("type") == "row":
+            row = p.get("title", "")
+            nested = p.get("panels", [])
+        else:
+            nested = [p]
+        for q in nested:
+            for t in q.get("targets", []):
                 if t.get("expr"):
-                    yield p.get("title", "?"), t.get("refId", "?"), t["expr"]
-    yield from walk(dashboard.get("panels", []))
+                    item = (q.get("title", "?"), t.get("refId", "?"), t["expr"])
+                    yield item + (row,) if with_row else item
 
 
 def structure_errors(dashboard: dict) -> list[str]:
@@ -77,8 +84,9 @@ def check(dashboard_path: Path, prom: str, start: float, end: float) -> list[dic
     rows = [{"panel": "(structure)", "ref": "", "series": 0, "points": 0, "error": e}
             for e in structure_errors(dash)]
     range_s = max(60, int(end - start))
-    for title, ref, expr in iter_targets(dash):
-        row = {"panel": title, "ref": ref, "series": 0, "points": 0, "error": ""}
+    for title, ref, expr, row_title in iter_targets(dash, with_row=True):
+        row = {"panel": title, "ref": ref, "series": 0, "points": 0, "error": "",
+               "optional": OPTIONAL_ROW_MARK in row_title}
         try:
             res = query_range(prom, render(expr, range_s), start, end)
             row["series"] = len(res)
@@ -89,12 +97,21 @@ def check(dashboard_path: Path, prom: str, start: float, end: float) -> list[dic
     return rows
 
 
+def failed(r: dict) -> bool:
+    if r["error"]:
+        return True
+    return r["points"] == 0 and r["panel"] != "(structure)" and not r.get("optional")
+
+
 def report(rows: list[dict]) -> str:
     L = ["| Panel | Query | Series | Points | Problem |", "|---|---|---|---|---|"]
     for r in rows:
-        problem = r["error"] or ("no data" if r["points"] == 0 and r["panel"] != "(structure)" else "")
+        problem = r["error"]
+        if not problem and r["points"] == 0 and r["panel"] != "(structure)":
+            problem = "no data (optional: that phase did not run)" if r.get("optional") else "no data"
         L.append(f"| {r['panel']} | {r['ref']} | {r['series']} | {r['points']} | {problem} |")
-    bad = [r for r in rows if r["error"] or (r["points"] == 0 and r["panel"] != "(structure)")]
+    bad = [r for r in rows if failed(r)]
     L.append("")
-    L.append(f"{len(rows) - len(bad)} of {len(rows)} queries OK." if bad else f"All {len(rows)} queries return data.")
+    L.append(f"{len(rows) - len(bad)} of {len(rows)} queries OK." if bad else
+             f"All {len(rows)} required queries return data.")
     return "\n".join(L)

@@ -1,5 +1,6 @@
 package calm.ops;
 
+import calm.model.AnomalyCandidate;
 import calm.model.ForecastedWindow;
 import calm.model.ScoredPoint;
 import calm.model.Window;
@@ -11,17 +12,27 @@ import org.apache.flink.util.OutputTag;
 
 /**
  * Scores the first {@code stride} actual points of each window against its forecast band
- * (paper §3.3). Failed forecasts go to {@link #FAILED}.
+ * (paper §3.3). Failed forecasts go to {@link #FAILED}. With {@code judgeContext > 0}, every
+ * flagged point also goes to {@link #CANDIDATES} with up to {@code judgeContext} points before
+ * it (from this window's context and actual values) and the points after it that this window
+ * already holds; {@link DelayedJudgeFunction} completes the rest.
  */
 public class AnomalyScoreFunction extends ProcessFunction<ForecastedWindow, ScoredPoint> {
     public static final OutputTag<ForecastedWindow> FAILED = new OutputTag<ForecastedWindow>("forecast-failed") {};
+    public static final OutputTag<AnomalyCandidate> CANDIDATES = new OutputTag<AnomalyCandidate>("anomaly-candidates") {};
 
     private final int stride;
+    private final int judgeContext;
     private transient Counter scored;
     private transient Counter anomalies;
 
     public AnomalyScoreFunction(int stride) {
+        this(stride, 0);
+    }
+
+    public AnomalyScoreFunction(int stride, int judgeContext) {
         this.stride = stride;
+        this.judgeContext = judgeContext;
     }
 
     @Override
@@ -59,8 +70,38 @@ public class AnomalyScoreFunction extends ProcessFunction<ForecastedWindow, Scor
             scored.inc();
             if (p.isAnomaly) {
                 anomalies.inc();
+                if (judgeContext > 0) {
+                    ctx.output(CANDIDATES, candidate(f, i, p));
+                }
             }
             out.collect(p);
         }
+    }
+
+    AnomalyCandidate candidate(ForecastedWindow f, int i, ScoredPoint p) {
+        Window w = f.window;
+        AnomalyCandidate c = new AnomalyCandidate();
+        c.runId = p.runId;
+        c.seriesId = p.seriesId;
+        c.ts = p.ts;
+        c.interval = w.interval;
+        c.actual = p.actual;
+        // TimesFM's point forecast; the band's middle if the server sent none
+        c.predicted = Double.isFinite(p.point) ? p.point : (p.q30 + p.q70) / 2;
+        c.lo = p.lo;
+        c.hi = p.hi;
+        c.score = p.score;
+        c.modelVersion = p.modelVersion;
+        c.windowStart = w.start;
+        int pos = w.context.length + i;                       // index in context ++ actual
+        int from = Math.max(0, pos - judgeContext);
+        c.before = new double[pos - from];
+        for (int k = from; k < pos; k++) {
+            c.before[k - from] = k < w.context.length ? w.context[k] : w.actual[k - w.context.length];
+        }
+        int nAfter = Math.min(judgeContext, w.actual.length - 1 - i);
+        c.after = new double[Math.max(0, nAfter)];
+        System.arraycopy(w.actual, i + 1, c.after, 0, c.after.length);
+        return c;
     }
 }

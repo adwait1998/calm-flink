@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "calm-judge"
+version = "0.1.0"
+description = "LLM judge service for the CALM-on-Flink replication (paper §3.4)"
+requires-python = ">=3.10"
+dependencies = [
+  "anthropic==2.12.0",
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+  "prometheus-client>=0.20",
+  "pydantic>=2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[tool.setuptools.packages.find]
+include = ["calm_judge*"]
+
+[tool.setuptools.package-data]
+calm_judge = ["prompt_*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"

@@ -1,4 +1,5 @@
 # Phase 1 end to end (see docs/IMPLEMENTATION_PLAN.md section 5). Launched by phase1.cmd.
+# With -Judge it runs Phase 2 instead (section 6): the LLM judge on every flagged point.
 # Steps: docker check -> build jar (Maven in Docker) -> compose up -> topics -> python deps
 #        -> model server (native, GPU) -> submit Flink job -> replay -> score -> cancel job
 param(
@@ -13,7 +14,11 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipTests,
     [switch]$KeepModelServer,
-    [switch]$NoIceberg               # skip the calm.scores Iceberg sink and its check
+    [switch]$NoIceberg,              # skip the calm.scores Iceberg sink and its check
+    [switch]$Judge,                  # Phase 2: LLM judge on flagged points (verdicts -> calm.verdicts)
+    [string]$Portion = "all",        # all | train (first 80% of each series)
+    [string]$JudgeLlm = "",          # override CALM_JUDGE_LLM: anthropic | heuristic (free dry run)
+    [switch]$SkipGolden              # skip the judge's golden cases
 )
 $ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -25,7 +30,7 @@ $log = Join-Path $logDir "$LogName-latest.log"
 $status = Join-Path $logDir "$LogName-status.txt"
 Set-Content -Path $log -Value "" -Encoding UTF8
 Set-Content -Path $status -Value "RUNNING $(Get-Date -Format s)" -Encoding UTF8
-if (-not $RunId) { $RunId = "p1-" + (Get-Date -Format "yyyyMMdd-HHmmss") }
+if (-not $RunId) { $RunId = $(if ($Judge) { "p2-" } else { "p1-" }) + (Get-Date -Format "yyyyMMdd-HHmmss") }
 
 function Log([string]$msg) {
     $line = "[$(Get-Date -Format HH:mm:ss)] $msg"
@@ -65,7 +70,7 @@ function Http-Ok([string]$url) {
     try { $r = Invoke-WebRequest -UseBasicParsing -Uri $url -TimeoutSec 5; return $r.StatusCode -eq 200 } catch { return $false }
 }
 
-Log "run id: $RunId   set: $Set   late fraction: $LateFraction"
+Log "run id: $RunId   set: $Set   portion: $Portion   late fraction: $LateFraction   judge: $Judge"
 $py = Join-Path $repo ".venv\Scripts\python.exe"
 $uv = Join-Path $repo ".tools\Scripts\uv.exe"
 if (-not (Test-Path $py)) { Fail "python-env-missing (run scripts\run-phase0.cmd once first)" }
@@ -113,7 +118,8 @@ if (-not (Wait-Until "flink rest" { Http-Ok "http://localhost:8081/overview" } 1
 # --- 4. Topics (idempotent). Small segments + 1-day retention keep Redpanda's disk use low
 #        (Docker's disk image may sit on a nearly full C: drive).
 Capture "docker" @("compose", "exec", "-T", "redpanda", "rpk", "cluster", "config", "set", "log_segment_size", "16777216") | Out-Null
-foreach ($t in @(@("ts.raw", 4), @("anomaly.scores", 4), @("ts.late", 1), @("forecast.failed", 1), @("run.control", 1))) {
+foreach ($t in @(@("ts.raw", 4), @("anomaly.scores", 4), @("ts.late", 1), @("forecast.failed", 1), @("run.control", 1),
+                 @("judge.verdicts", 4))) {
     $o = Capture "docker" @("compose", "exec", "-T", "redpanda", "rpk", "topic", "create", $t[0], "-p", "$($t[1])", "-r", "1",
                             "-c", "retention.ms=86400000", "-c", "segment.bytes=16777216")
     Log "topic $($t[0]): $(if ($o -match 'OK|already exists|TOPIC_ALREADY_EXISTS') { 'ok' } else { $o })"
@@ -150,6 +156,29 @@ $probe = Capture "docker" @("compose", "exec", "-T", "jobmanager", "bash", "-c",
 if ($probe -notmatch '"status":"ok"') { Log "container -> host model server probe: $probe"; Fail "model-server-unreachable-from-docker" }
 Log "containers reach the model server"
 
+# --- 6b. Phase 2: the LLM judge (container; the API key stays in .env and is never logged)
+if ($Judge) {
+    if ($JudgeLlm) { $env:CALM_JUDGE_LLM = $JudgeLlm }
+    $llm = if ($env:CALM_JUDGE_LLM) { $env:CALM_JUDGE_LLM } else { "anthropic" }
+    if ($llm -eq "anthropic") {
+        $envFile = Join-Path $repo ".env"
+        $hasKey = (Test-Path $envFile) -and (Select-String -Path $envFile -Pattern '^\s*ANTHROPIC_API_KEY\s*=\s*\S+' -Quiet)
+        if (-not $hasKey) { Log "no ANTHROPIC_API_KEY in .env (copy .env.example to .env and add it)"; Fail "no-api-key" }
+    }
+    Log "judge LLM: $llm"
+    $rc = Run "docker" @("compose", "--profile", "judge", "up", "-d", "--build", "judge")
+    if ($rc -ne 0) { Fail "judge-up" }
+    if (-not (Wait-Until "judge" { Http-Ok "http://localhost:8001/health" } 180)) {
+        Run "docker" @("compose", "logs", "--no-color", "--tail", "40", "judge") | Out-Null
+        Fail "judge-not-healthy"
+    }
+    Log ("judge: " + (Invoke-WebRequest -UseBasicParsing http://localhost:8001/health).Content)
+    if (-not $SkipGolden) {
+        $rc = Run "docker" @("compose", "exec", "-T", "judge", "python", "-m", "calm_judge", "golden")
+        if ($rc -ne 0) { Fail "judge-golden" }
+    }
+}
+
 # --- 7. Submit the job (cancel leftovers from earlier runs first: this is a dev cluster)
 try {
     (Invoke-RestMethod "http://localhost:8081/jobs").jobs | Where-Object { $_.status -in @("RUNNING", "RESTARTING", "CREATED") } |
@@ -162,6 +191,7 @@ $jobArgs = @("compose", "exec", "-T", "--user", "flink", "jobmanager", "flink", 
              "--run-id", $RunId, "--bootstrap", "redpanda:9092",
              "--model-server", "http://host.docker.internal:8000", "--start-ms", "$startMs")
 if (-not $NoIceberg) { $jobArgs += @("--iceberg-warehouse", "file:///warehouse") }
+if ($Judge) { $jobArgs += @("--judge", "http://judge:8001") }
 $sub = Capture "docker" $jobArgs
 if ($sub -notmatch "JobID ([0-9a-f]{32})") { Fail "job-submit" }
 $jobId = $Matches[1]
@@ -172,7 +202,8 @@ Start-Sleep -Seconds 5   # let the Kafka source finish partition discovery
 
 # --- 8. Replay + score
 $replayArgs = @("-m", "calm_bench", "replay", "--set", $Set, "--run-id", $RunId,
-                "--max-lateness", "$MaxLateness", "--late-fraction", "$LateFraction", "--speed", "$Speed")
+                "--max-lateness", "$MaxLateness", "--late-fraction", "$LateFraction", "--speed", "$Speed",
+                "--portion", $Portion)
 if ($KillTaskManagerAt -gt 0) {
     # Replay in the background, kill the TaskManager mid-stream, bring it back, and let the
     # job restore from its last checkpoint.
@@ -207,17 +238,33 @@ if ($KillTaskManagerAt -gt 0) {
     $rc = Run $py $replayArgs
     if ($rc -ne 0) { Fail "replay" }
 }
-$scoreArgs = @("-m", "calm_bench", "pipeline-auc", "--set", $Set, "--run-id", $RunId)
-if ($LateFraction -gt 0) { $scoreArgs += "--check-late" }
-$rc = Run $py $scoreArgs
-$scoreRc = $rc
-if (-not $NoIceberg) {
-    # Same check against the exactly-once Iceberg copy, read through its metadata (uncommitted files
-    # from a failed attempt are invisible). Runs in the scorer container: the table's paths are /warehouse/...
-    $iceRc = Run "docker" @("compose", "run", "--rm", "scorer", "pipeline-auc", "--source", "iceberg",
-                            "--set", $Set, "--run-id", $RunId)
-    Log "iceberg check exit code: $iceRc (0 = AUC exact or near and no duplicate rows)"
-    if ($scoreRc -eq 0 -and $iceRc -ne 0) { $scoreRc = 10 + $iceRc }
+if (-not $NoIceberg) { Run "docker" @("compose", "--profile", "tools", "build", "scorer") | Out-Null }
+$scoreRc = 0
+if ($Portion -eq "all") {
+    $scoreArgs = @("-m", "calm_bench", "pipeline-auc", "--set", $Set, "--run-id", $RunId)
+    if ($LateFraction -gt 0) { $scoreArgs += "--check-late" }
+    $rc = Run $py $scoreArgs
+    $scoreRc = $rc
+    if (-not $NoIceberg) {
+        # Same check against the exactly-once Iceberg copy, read through its metadata (uncommitted files
+        # from a failed attempt are invisible). Runs in the scorer container: the table's paths are /warehouse/...
+        $iceRc = Run "docker" @("compose", "run", "--rm", "scorer", "pipeline-auc", "--source", "iceberg",
+                                "--set", $Set, "--run-id", $RunId)
+        Log "iceberg check exit code: $iceRc (0 = AUC exact or near and no duplicate rows)"
+        if ($scoreRc -eq 0 -and $iceRc -ne 0) { $scoreRc = 10 + $iceRc }
+    }
+} else {
+    Log "portion ${Portion}: the hold-out was not replayed, so the Phase 1 AUC check is skipped"
+}
+if ($Judge) {
+    if ($NoIceberg) {
+        Log "judge report skipped: it reads calm.verdicts (drop -NoIceberg)"
+    } else {
+        # Waits until every flagged point of the run has its verdict committed to calm.verdicts.
+        $jrRc = Run "docker" @("compose", "run", "--rm", "scorer", "judge-report", "--run-id", $RunId)
+        Log "judge report exit code: $jrRc (0 = exactly one verdict per flagged point)"
+        if ($scoreRc -eq 0 -and $jrRc -ne 0) { $scoreRc = 20 + $jrRc }
+    }
 }
 if ($DumpMetrics) {
     try {
@@ -247,6 +294,6 @@ if ($exc) { Log "job root exception: $exc" }
 Run "docker" @("compose", "exec", "-T", "jobmanager", "flink", "cancel", $jobId) | Out-Null
 if ($script:modelProc -and -not $KeepModelServer) { Stop-Process -Id $script:modelProc.Id -Force -ErrorAction SilentlyContinue; Log "model server stopped" }
 
-Log "phase1 pipeline-auc exit code: $scoreRc (0 = every series exact or near)"
+Log "phase exit code: $scoreRc (0 = every check passed)"
 Set-Content -Path $status -Value "DONE rc=$scoreRc run=$RunId $(Get-Date -Format s)" -Encoding UTF8
 exit $scoreRc
