@@ -113,17 +113,22 @@ services:
     ports:
       - "3000:3000"
 
-  # Phase 2 LLM judge (profile "judge"). ANTHROPIC_API_KEY comes from .env (never committed);
-  # CALM_JUDGE_LLM=heuristic runs a free stand-in for plumbing tests. Verdict cache in a volume.
+  # Phase 2 LLM judge (profile "judge"). CALM_JUDGE_LLM picks the model: anthropic (Claude; the
+  # ANTHROPIC_API_KEY comes from .env, never committed), ollama (a local model served by Ollama on
+  # the host, reached like the model server), or heuristic (a free stand-in for plumbing tests).
   judge:
     profiles: ["judge"]
     build: ./judge
     image: calm-judge:local
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     env_file:
       - path: .env
         required: false
     environment:
       CALM_JUDGE_LLM: ${CALM_JUDGE_LLM:-anthropic}
+      CALM_JUDGE_OLLAMA_MODEL: ${CALM_JUDGE_OLLAMA_MODEL:-qwen3:4b}
+      CALM_JUDGE_OLLAMA_URL: ${CALM_JUDGE_OLLAMA_URL:-http://host.docker.internal:11434}
       CALM_JUDGE_CACHE: /data/judge-cache.sqlite
     volumes:
       - judge-cache:/data

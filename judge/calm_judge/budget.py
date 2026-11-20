@@ -20,6 +20,8 @@ PRICES = {
 
 
 def price_for(model: str) -> dict:
+    if model.startswith("ollama/"):          # local model: no per-token cost (calls can still be capped)
+        return {"input": 0.0, "output": 0.0}
     p = dict(PRICES.get(model, {}))
     if "CALM_JUDGE_PRICE_IN" in os.environ:
         p["input"] = float(os.environ["CALM_JUDGE_PRICE_IN"])

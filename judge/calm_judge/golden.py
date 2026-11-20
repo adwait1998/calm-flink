@@ -29,3 +29,31 @@ def cases() -> list[tuple[str, dict, str]]:
              {**common, "after": AFTER_SHIFT}, "KEEP"),
             ("mirror: 30% -> spike 95% -> back to 30%",
              {**common, "after": AFTER_RETURN}, "REMOVE")]
+
+
+def _noisy(mean: float, sd: float, n: int, seed: int) -> list[float]:
+    rng = random.Random(seed)
+    return [round(rng.gauss(mean, sd), 2) for _ in range(n)]
+
+
+def _case(name, before, actual, after, expected, ts=2000):
+    m = sum(before) / len(before)
+    sd = (sum((x - m) ** 2 for x in before) / len(before)) ** 0.5
+    return (name, {"run_id": "bakeoff", "series_id": "synthetic", "ts": ts, "actual": actual,
+                   "predicted": round(m, 2), "lo": round(m - 3 * sd, 2), "hi": round(m + 3 * sd, 2),
+                   "score": 5.0, "before": before, "after": after}, expected)
+
+
+def extra_cases() -> list[tuple[str, dict, str]]:
+    """Harder synthetic cases for choosing a local judge model (not acceptance criteria)."""
+    import math
+    sine = [round(50 + 10 * math.sin(2 * math.pi * t / 12), 2) for t in range(51)]
+    burst_after = [22.0, 20.1, 17.8, 14.9] + _noisy(10, 0.5, 21, seed=14)
+    ramp_after = [round(112 + 1.0 * (i + 1) + random.Random(15 + i).uniform(-0.6, 0.6), 2) for i in range(25)]
+    return [
+        _case("noisy level, spike to 90, back to ~50", _noisy(50, 4, 25, 11), 90.0, _noisy(50, 4, 25, 12), "REMOVE"),
+        _case("level ~80, drop to 20, settles at ~45", _noisy(80, 1.5, 25, 13), 20.0, _noisy(45, 1.5, 25, 16), "KEEP"),
+        _case("12-step seasonal cycle, one point at 95, cycle continues", sine[:25], 95.0, sine[26:51], "REMOVE"),
+        _case("flat ~10, burst to 25 that decays back within 5 points", _noisy(10, 0.5, 25, 17), 25.0, burst_after, "REMOVE"),
+        _case("flat ~100, then a steady upward ramp starts", _noisy(100, 1.0, 25, 18), 112.0, ramp_after, "KEEP"),
+    ]

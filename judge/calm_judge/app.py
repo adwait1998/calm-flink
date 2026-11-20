@@ -4,11 +4,14 @@ POST /judge          JudgeRequest -> verdict (decision, confidence, reasoning, c
 GET  /runs/{run_id}  per-run accounting: requests, cache hits, LLM calls, tokens, USD
 GET  /health, /metrics (Prometheus)
 
-Config (env): ANTHROPIC_API_KEY, CALM_JUDGE_LLM=anthropic|heuristic, CALM_JUDGE_MODEL
+Config (env): ANTHROPIC_API_KEY, CALM_JUDGE_LLM=anthropic|ollama|heuristic, CALM_JUDGE_MODEL
 (claude-haiku-5-5), CALM_JUDGE_MAX_USD (5.00 per run), CALM_JUDGE_MAX_CALLS (0 = no limit),
 CALM_JUDGE_RPM (50), CALM_JUDGE_CONCURRENCY (8), CALM_JUDGE_TIMEOUT_S (20),
 CALM_JUDGE_MAX_TOKENS (1024), CALM_JUDGE_EFFORT (low), CALM_JUDGE_CACHE (/data/judge-cache.sqlite),
 CALM_JUDGE_HOST (0.0.0.0), CALM_JUDGE_PORT (8001).
+Ollama: CALM_JUDGE_OLLAMA_MODEL (qwen3:4b), CALM_JUDGE_OLLAMA_URL (http://host.docker.internal:11434),
+CALM_JUDGE_OLLAMA_NUM_CTX (4096), CALM_JUDGE_OLLAMA_THINK (off for thinking models);
+CALM_JUDGE_CONCURRENCY defaults to 2 and CALM_JUDGE_TIMEOUT_S to 300 for it.
 """
 from __future__ import annotations
 
@@ -54,8 +57,17 @@ def make_llm(env=os.environ):
     if kind == "heuristic":
         from .llm import HeuristicLLM
         return HeuristicLLM()
+    if kind == "ollama":
+        from .llm import OllamaLLM
+        return OllamaLLM(name=env.get("CALM_JUDGE_OLLAMA_MODEL", "qwen3:4b"),
+                         base_url=env.get("CALM_JUDGE_OLLAMA_URL", "http://host.docker.internal:11434"),
+                         max_tokens=int(env.get("CALM_JUDGE_MAX_TOKENS", 1024)),
+                         timeout_s=float(env.get("CALM_JUDGE_TIMEOUT_S", 300)),
+                         concurrency=int(env.get("CALM_JUDGE_CONCURRENCY", 2)),
+                         num_ctx=int(env.get("CALM_JUDGE_OLLAMA_NUM_CTX", 4096)),
+                         think=env.get("CALM_JUDGE_OLLAMA_THINK") or None)
     if kind != "anthropic":
-        raise ValueError(f"CALM_JUDGE_LLM must be anthropic or heuristic, got {kind!r}")
+        raise ValueError(f"CALM_JUDGE_LLM must be anthropic, ollama or heuristic, got {kind!r}")
     if not env.get("ANTHROPIC_API_KEY"):
         raise RuntimeError("ANTHROPIC_API_KEY is not set (put it in .env; see .env.example)")
     from .llm import AnthropicLLM

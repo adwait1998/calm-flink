@@ -58,3 +58,46 @@ def test_missing_api_key_is_a_clear_error():
     import pytest
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
         make_judge(env={}, store=Store(":memory:"))
+
+
+def test_ollama_request_shape_and_response_handling():
+    import httpx
+    from calm_judge.llm import OllamaLLM
+    seen = {}
+
+    def handler(request):
+        seen["path"] = request.url.path
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "model": "qwen3:4b", "done": True, "done_reason": "stop", "prompt_eval_count": 640, "eval_count": 88,
+            "message": {"role": "assistant", "content": '{"reasoning_steps":"r","decision":"REMOVE","confidence_score":0.7}'}})
+
+    llm = OllamaLLM("qwen3:4b", base_url="http://ollama:11434",
+                    client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    r = asyncio.run(llm.complete("sys", "user"))
+    b = seen["body"]
+    assert seen["path"] == "/api/chat" and b["model"] == "qwen3:4b" and b["stream"] is False
+    assert b["format"]["properties"]["decision"]["enum"] == ["KEEP", "REMOVE"]
+    assert b["options"]["temperature"] == 0 and b["options"]["seed"] == 42 and b["think"] is False
+    assert [m["role"] for m in b["messages"]] == ["system", "user"]
+    assert (r.model, r.input_tokens, r.output_tokens, r.stop_reason) == ("ollama/qwen3:4b", 640, 88, "end_turn")
+    assert "think" not in OllamaLLM("gemma3:4b", client=httpx.AsyncClient()).payload("s", "u")
+
+
+def test_ollama_unreachable_is_a_judge_failure_not_a_crash():
+    import httpx
+    from calm_judge.llm import LlmError, OllamaLLM
+    import pytest
+
+    def handler(request):
+        raise httpx.ConnectError("refused")
+    llm = OllamaLLM("qwen3:1.7b", retries=1, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(LlmError, match="unreachable"):
+        asyncio.run(llm.complete("s", "u"))
+
+
+def test_ollama_models_cost_nothing_but_keep_the_budget():
+    from calm_judge.budget import price_for
+    j = make_judge(env={"CALM_JUDGE_LLM": "ollama", "CALM_JUDGE_OLLAMA_MODEL": "phi4-mini:latest"},
+                   store=Store(":memory:"))
+    assert j.model == "ollama/phi4-mini:latest" and price_for(j.model) == {"input": 0.0, "output": 0.0}
