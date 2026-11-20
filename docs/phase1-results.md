@@ -1,0 +1,57 @@
+# Phase 1 results: the streaming pipeline vs. Phase 0
+
+Run on 2026-11-19 on the development laptop: Flink 1.20.5 (1 JobManager, 1 TaskManager, parallelism 1),
+Redpanda v26.2.6, TimesFM 1.0-200m served natively on the RTX 3050 Ti (micro-batches of up to 16 windows).
+Series: WSD_94, 101-freeway-traffic, 9.374_col_3 (`9_3_500000_74.test_col_3`); 115,300 points replayed
+out of order (delay U{0..10} intervals), 114,916 scored. Reproduce with `scripts\phase1.cmd`.
+
+## 1. Main acceptance: the pipeline reproduces Phase 0 exactly
+
+With the model fixed, the pipeline's ROC AUC on each 20% hold-out equals the static baseline's (`runs/baseline`)
+with Δ = 0, the `actual` values Flink emits equal the dataset bit for bit, and the Java scorer agrees with the
+Python one to the last bit. End to end (replay start to all scores back) took about 30 s.
+
+| Series | Pipeline AUC | Phase 0 AUC | Δ | Verdict | Missing | max|actual − data| | max|Java − Python score| |
+|---|---|---|---|---|---|---|---|
+| WSD_94 | 0.543458 | 0.543458 | +0.00e+00 | exact | 0 | 0.00e+00 | 0.00e+00 |
+| 101-freeway-traffic | 0.454423 | 0.454423 | +0.00e+00 | exact | 0 | 0.00e+00 | 0.00e+00 |
+| 9_3_500000_74.test_col_3 | 0.499285 | 0.499285 | +0.00e+00 | exact | 0 | 0.00e+00 | 0.00e+00 |
+
+Worst |Δ| over 3 series: 0.00e+00. 3 exact, 0 near, 0 mismatched.
+
+## 2. Late data (1% of points)
+
+1,152 points (1%) were held back and replayed after the on-time stream and a 3 s pause (D-08). 1,102 of them were
+genuinely late, i.e. the window that scores them had already fired; the other 50 fall in each series' final window,
+which only fires at end of stream. Every late point was routed to `ts.late`, gap-filled in its window, and the job
+kept running. AUC moved by at most 7×10⁻⁴. The on-time Δ is of the same size because gap-filled values also sit in the
+*context* of later windows and shift those forecasts slightly; that is the expected effect, now measured.
+
+A first attempt delayed late points in-stream by ~140–200 intervals and produced only 1 late point: Flink emits
+watermarks every 200 ms, and at full replay speed the stream moves ~900 intervals per series in that time.
+
+| Series | Pipeline AUC | Phase 0 AUC | Δ | Verdict | Missing | max|actual − data| | max|Java − Python score| |
+|---|---|---|---|---|---|---|---|
+| WSD_94 | 0.544180 | 0.543458 | +7.22e-04 | near | 0 | 3.13e+02 | 0.00e+00 |
+| 101-freeway-traffic | 0.453814 | 0.454423 | -6.09e-04 | near | 0 | 1.30e+01 | 0.00e+00 |
+| 9_3_500000_74.test_col_3 | 0.499471 | 0.499285 | +1.86e-04 | near | 0 | 1.27e-01 | 0.00e+00 |
+
+
+
+| Series | Late (all) | Late (hold-out) | On-time AUC | Phase 0 (same points) | Δ on-time |
+|---|---|---|---|---|---|
+| WSD_94 | 181 | 23 | 0.544292 | 0.543565 | +7.27e-04 |
+| 101-freeway-traffic | 475 | 70 | 0.454411 | 0.455024 | -6.13e-04 |
+| 9_3_500000_74.test_col_3 | 446 | 76 | 0.499507 | 0.499846 | -3.39e-04 |
+
+Worst |Δ| over 3 series: 7.22e-04. 0 exact, 3 near, 0 mismatched.
+
+## 3. Still open for Phase 1
+
+- **TaskManager kill mid-run:** the first attempt killed and restarted the TaskManager; the job resumed, but the
+  launcher misread the replay's exit code. The re-run was cut short when Docker Desktop stopped because drive C:
+  ran out of space (Docker's disk image lived on C:). Pending: move Docker's disk image to E:, re-run.
+- **Grafana dashboard** (input rate, window emit rate, forecast latency, late points, Kafka lag, checkpoint
+  duration): Prometheus scrapes Flink and the model server; the dashboard JSON is not written yet.
+- **Iceberg sink** (`calm.scores`, exactly-once): not built yet. Phase 1 writes to Kafka at-least-once and the
+  scorer de-duplicates on (run_id, series_id, ts).

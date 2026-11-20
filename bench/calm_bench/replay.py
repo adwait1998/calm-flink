@@ -26,6 +26,7 @@ class ReplayConfig:
     late_fraction: float = 0.0    # share of points delayed past the window that needs them
     horizon: int = 128            # used to size the delay that makes a point truly late
     seed: int = 42
+    late_pause_s: float = 3.0     # pause before the late tail, so watermarks pass their windows
 
 
 def arrival_times(n: int, cfg: ReplayConfig, seed_offset: int = 0) -> tuple[np.ndarray, np.ndarray]:
@@ -46,20 +47,21 @@ def arrival_times(n: int, cfg: ReplayConfig, seed_offset: int = 0) -> tuple[np.n
     return np.arange(n, dtype=np.int64) + delay, late
 
 
-def interleave(series: list[Series], cfg: ReplayConfig) -> list[tuple[int, int]]:
-    """(series position, point index) pairs for all series, merged by arrival time.
+def interleave(series: list[Series], cfg: ReplayConfig) -> list[tuple[int, int, bool]]:
+    """(series position, point index, is_late) for all series, merged by arrival time.
     Ties break by series position, then point index, so the order is deterministic."""
-    arr, sid, pid = [], [], []
+    arr, sid, pid, lat = [], [], [], []
     for j, s in enumerate(series):
-        a, _ = arrival_times(len(s), cfg, j)
+        a, late = arrival_times(len(s), cfg, j)
         arr.append(a)
+        lat.append(late)
         sid.append(np.full(len(s), j, dtype=np.int64))
         pid.append(np.arange(len(s), dtype=np.int64))
     if not arr:
         return []
-    arr, sid, pid = (np.concatenate(x) for x in (arr, sid, pid))
+    arr, sid, pid, lat = (np.concatenate(x) for x in (arr, sid, pid, lat))
     order = np.lexsort((pid, sid, arr))
-    return list(zip(sid[order].tolist(), pid[order].tolist()))
+    return list(zip(sid[order].tolist(), pid[order].tolist(), lat[order].tolist()))
 
 
 def record(run_id: str, s: Series, idx: int, seq: int) -> dict:
@@ -89,15 +91,28 @@ def replay(series: list[Series], run_id: str, bootstrap: str, topic: str = "ts.r
     p.produce(control_topic, json.dumps({"run_id": run_id, "event": "start",
                                          "series": [s.name for s in series]}).encode())
     t0, n = time.perf_counter(), 0
-    for j, idx in interleave(series, cfg):
+    events = interleave(series, cfg)
+    # Late points go in a tail after the on-time stream and a pause. Watermarks advance only
+    # periodically (200 ms), so at full replay speed an in-stream delay of a few hundred
+    # intervals is not late at all; the tail makes lateness independent of replay speed (D-08).
+    ontime = [(j, i) for j, i, late in events if not late]
+    tail = sorted(((j, i) for j, i, late in events if late), key=lambda e: (e[1], e[0]))
+    for k, (j, idx) in enumerate(ontime + tail):
+        if k == len(ontime) and tail:
+            p.flush(60)
+            print(f"  pausing {cfg.late_pause_s:.0f}s, then sending {len(tail):,} late points")
+            time.sleep(cfg.late_pause_s)
         s = series[j]
         p.produce(topic, key=s.name.encode(), value=json.dumps(record(run_id, s, idx, n)).encode())
         n += 1
         if n % 50000 == 0:
             p.poll(0)
             print(f"  produced {n:,}")
-        if speed > 0:
-            time.sleep(1.0 / speed)
+        if speed > 0 and n % 500 == 0:
+            # pace in blocks: Windows sleep granularity (~15 ms) breaks per-message sleeps
+            ahead = n / speed - (time.perf_counter() - t0)
+            if ahead > 0:
+                time.sleep(ahead)
         while len(p) > 500_000:
             p.poll(0.1)
     for part in partitions:

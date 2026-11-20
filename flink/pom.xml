@@ -19,6 +19,20 @@
     <log4j.version>2.24.1</log4j.version>
   </properties>
 
+  <dependencyManagement>
+    <dependencies>
+      <!-- One Jackson version for every module: other dependencies drag in an older
+           jackson-core, which breaks jackson-databind 2.17 at runtime (NoSuchMethodError) -->
+      <dependency>
+        <groupId>com.fasterxml.jackson</groupId>
+        <artifactId>jackson-bom</artifactId>
+        <version>${jackson.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+
   <dependencies>
     <!-- Provided by the Flink runtime -->
     <dependency>
@@ -35,6 +49,13 @@
     </dependency>
 
     <!-- Bundled into the job jar -->
+    <dependency>
+      <!-- DeliveryGuarantee etc.; Flink loads org.apache.flink.* parent-first, so a copy in
+           flink-dist wins if present and this one is used otherwise -->
+      <groupId>org.apache.flink</groupId>
+      <artifactId>flink-connector-base</artifactId>
+      <version>${flink.version}</version>
+    </dependency>
     <dependency>
       <groupId>org.apache.flink</groupId>
       <artifactId>flink-connector-kafka</artifactId>

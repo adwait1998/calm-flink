@@ -75,6 +75,10 @@ references are to that version.
 - **Chosen:** Replay shuffles within a bounded delay of 10 × interval; 1% of
   points arrive later than allowed lateness (5 × interval) to exercise
   late-data handling. Watermark: bounded out-of-orderness of 10 × interval.
+- **2026-11-19 (Phase 1):** Late points are replayed as a tail after the on-time stream
+  and a 3 s pause. Delaying them in-stream by a few hundred intervals did not make them
+  late: Flink emits watermarks every 200 ms, and at full replay speed the stream moves
+  ~900 intervals per series in that time, so only 1 of ~1,150 "late" points was late.
 
 ## D-09 — Interpolation
 - **Paper:** Linear or forward-fill for missing timestamps (§3.2).

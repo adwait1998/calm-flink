@@ -33,9 +33,10 @@ def test_interleave_merges_by_arrival_and_is_deterministic():
     cfg = ReplayConfig(max_lateness=5)
     ev = interleave([s1, s2], cfg)
     assert len(ev) == 500 and ev == interleave([s1, s2], cfg)
-    assert sorted(i for j, i in ev if j == 0) == list(range(300))
+    assert sorted(i for j, i, _ in ev if j == 0) == list(range(300))
+    assert not any(late for _, _, late in ev)
     # merged stream stays roughly in event-time order across series
-    ts = [i for _, i in ev]
+    ts = [i for _, i, _ in ev]
     assert max(ts[k] - ts[k + 1] for k in range(len(ts) - 1)) <= 5
 
 
@@ -89,3 +90,16 @@ def test_score_series_flags_missing_and_mismatch():
         recs[t]["q80"] += 10.0           # a different model / wrong window
     row = score_series(s, recs, base)
     assert row["verdict"] in ("near", "mismatch") and row["java_vs_python_score_max_abs_diff"] > 0
+
+
+def test_ontime_delta_is_zero_when_only_late_points_differ(tmp_path):
+    s = _syn()
+    base, arrays = B.run_series(s, NaiveForecaster(), B.BaselineConfig(align="grid"))
+    np.savez(tmp_path / "syn.npz", **arrays)
+    recs = _pipeline_records(s)
+    late = {2500, 2501, 2900}
+    for t in late:
+        recs[t]["actual"] += 3.0                 # late point: window saw an interpolated value
+    row = score_series(s, recs, base, late_ts=late, baseline_npz=tmp_path / "syn.npz")
+    assert row["late_total"] == 3 and row["late_in_test"] == 3
+    assert row["ontime_delta"] == 0.0

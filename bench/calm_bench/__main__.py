@@ -82,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     pa.add_argument("--baseline", type=Path, help="Phase 0 run dir (default runs/baseline)")
     pa.add_argument("--timeout", type=float, default=900)
     pa.add_argument("--idle", type=float, default=120)
+    pa.add_argument("--check-late", action="store_true", help="also read ts.late and report on-time AUC")
     c = sub.add_parser("compare", help="baseline AUC vs. the paper's Orig. column")
     c.add_argument("--run", type=Path, help="run directory (default: runs/baseline)")
     p = sub.add_parser("phase0", help="download, index, check, select, baseline, compare")
@@ -120,7 +121,9 @@ def main(argv: list[str] | None = None) -> int:
         from .pipeline_auc import run_check
         series = [datasets.load_series(n) for n in datasets.resolve_set(a.set)]
         rows = run_check(series, a.run_id, a.bootstrap, a.baseline or runs_dir() / "baseline",
-                         runs_dir() / "phase1" / a.run_id, a.timeout, a.idle)
+                         runs_dir() / "phase1" / a.run_id, a.timeout, a.idle, check_late=a.check_late)
+        if a.check_late:   # late points change windows by design; the on-time Δ is reported, not gated
+            return 0 if all(r.get("status") == "ok" for r in rows) else 3
         return 0 if all(r.get("verdict") in ("exact", "near") for r in rows) else 3
     elif a.cmd == "compare":
         print(compare(a.run or runs_dir() / "baseline"))
