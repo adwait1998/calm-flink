@@ -18,7 +18,7 @@ implementation, with every place the paper is underspecified logged in
 | Phase | What | State |
 |---|---|---|
 | 0 | Benchmark harness + static TimesFM baseline (no streaming) | **done**: reproduces the paper's baseline ([results](docs/phase0-results.md)) |
-| 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference) | mostly done: reproduces Phase 0 exactly, survives late data and a TaskManager kill ([results](docs/phase1-results.md)); Grafana dashboard and Iceberg sink to go |
+| 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference) | mostly done: reproduces Phase 0 exactly, survives late data and a TaskManager kill, Grafana dashboard ([results](docs/phase1-results.md)); Iceberg exactly-once sink to go |
 | 2 | LLM judge with delayed judgment, cache and budget cap | not started |
 | 3 | Closed loop: batching, fine-tune worker, in-flight model swap | not started |
 | 4 | Full benchmark run | not started |
@@ -42,6 +42,8 @@ after their window fired, they go to a side output and AUC moves by at most 7×1
 TaskManager mid-stream, the job restores from its last checkpoint and still gives Δ = 0; the
 6,912 scores it re-emits to the at-least-once Kafka sink are bit-identical to the originals.
 
+![Grafana: the TaskManager-kill run, drain of the Kafka backlog after the restore](docs/img/phase1-dashboard-tmkill.png)
+
 ## Quickstart (Windows, NVIDIA GPU)
 
 Everything runs from double-clickable launchers in `scripts\` that log to `runs\logs\`.
@@ -56,6 +58,7 @@ under `E:\DevCache` (`scripts\env.ps1`).
 | `phase1.cmd` | build the Flink job (Maven in Docker), `docker compose up`, create topics, start the model server on the GPU, submit the job, replay, score against Phase 0 | `phase1-latest.log` |
 | `phase1-checks.cmd` | the late-data and TaskManager-kill variants of `phase1.cmd` | `phase1-late-latest.log`, `phase1-tmkill-latest.log` |
 | `rescore.cmd` | re-score the last run from Kafka, no replay | `rescore-latest.log` |
+| `check-dashboard.cmd` | check every Grafana panel query returns data for the last run, and screenshot the dashboard (Grafana: http://localhost:3000) | `check-dashboard-latest.log` |
 | `stack-down.cmd` | stop the Docker stack | |
 
 Phase 1 also needs Docker Desktop (WSL 2 backend). The stack is Redpanda, a Flink 1.20

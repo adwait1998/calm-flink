@@ -83,6 +83,10 @@ def main(argv: list[str] | None = None) -> int:
     pa.add_argument("--timeout", type=float, default=900)
     pa.add_argument("--idle", type=float, default=120)
     pa.add_argument("--check-late", action="store_true", help="also read ts.late and report on-time AUC")
+    dc = sub.add_parser("check-dashboard", help="run every Grafana panel query against Prometheus")
+    dc.add_argument("--dashboard", type=Path, default=Path("infra/grafana/dashboards/calm-pipeline.json"))
+    dc.add_argument("--prom", default="http://localhost:9090")
+    dc.add_argument("--minutes", type=float, default=60, help="check the last N minutes")
     c = sub.add_parser("compare", help="baseline AUC vs. the paper's Orig. column")
     c.add_argument("--run", type=Path, help="run directory (default: runs/baseline)")
     p = sub.add_parser("phase0", help="download, index, check, select, baseline, compare")
@@ -125,6 +129,13 @@ def main(argv: list[str] | None = None) -> int:
         if a.check_late:   # late points change windows by design; the on-time Δ is reported, not gated
             return 0 if all(r.get("status") == "ok" for r in rows) else 3
         return 0 if all(r.get("verdict") in ("exact", "near") for r in rows) else 3
+    elif a.cmd == "check-dashboard":
+        import time as _time
+        from .dashboard_check import check, report as dash_report
+        end = _time.time()
+        rows = check(a.dashboard, a.prom, end - a.minutes * 60, end)
+        print(dash_report(rows))
+        return 0 if all(not r["error"] and (r["points"] or r["panel"] == "(structure)") for r in rows) else 4
     elif a.cmd == "compare":
         print(compare(a.run or runs_dir() / "baseline"))
     elif a.cmd == "phase0":

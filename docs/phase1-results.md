@@ -76,10 +76,35 @@ The first attempt (2026-11-19) restarted correctly too, but the launcher lost th
 PowerShell quirk with `Start-Process -PassThru`), and the re-run was cut short when Docker Desktop stopped because
 drive C: was full. Docker's disk image now lives on E: (`E:\DockerDesktopWSL`, setting `CustomWslDistroDir`).
 
-## 4. Still open for Phase 1
+## 4. Grafana dashboard
 
-- **Grafana dashboard** (input rate, window emit rate, forecast latency, late points, Kafka lag, checkpoint
-  duration): Prometheus scrapes Flink and the model server (386 `flink_*`/`calm_*` series, listed by
-  `-DumpMetrics`); the dashboard JSON is not written yet.
+`infra/grafana/dashboards/calm-pipeline.json` (folder CALM, uid `calm-pipeline`, provisioned at startup) shows input
+rate, windows emitted, points scored, forecast latency p50/p99 and GPU time, batch size, forecast calls / retries /
+failures, late points, gap-fills and duplicates, anomalies, Kafka source lag (`pendingRecords`), checkpoint
+duration, and busy / back-pressure time, with a job picker (`job_name` = `calm_phase1_<run id>`).
+`scripts\check-dashboard.cmd` restarts Grafana so it re-reads provisioning, runs every panel query against
+Prometheus over the last run (`python -m calm_bench check-dashboard`: all 26 return data), and saves a headless-Edge
+screenshot. `bench/tests/test_dashboard.py` checks the JSON offline (ids, grid, datasource, required panels).
+
+The TaskManager-kill run above, as the dashboard shows it:
+
+![Grafana dashboard during the TaskManager-kill run](img/phase1-dashboard-tmkill.png)
+
+- **Before the kill** the job runs slowly, about 1,300 records/s, while the model server warms up (request p99 ≈ 5 s
+  for the first CUDA calls).
+- **After the restore** the source finds about 70,000 records waiting in `ts.raw` and drains them in about 25 s at up
+  to 4,500 records/s, with the source 100% back-pressured and checkpoints stretching to about 3.7 s. This is the
+  pipeline's throughput ceiling on this laptop: about 4,500 points/s, or 35–40 windows/s.
+- **What limits it is the model server, not the GPU.** Mean batch is about 9 windows, GPU forward p50 is about 0.07 s,
+  but request p50 is about 0.7 s. With 32 forecasts in flight (the async capacity) and 0.7 s each, Little's law gives
+  about 45 windows/s, close to the 35–40 observed. So requests spend most of their time queued in the server, and each batch cycle
+  costs roughly three times its forward pass. Likely causes are JSON handling and CPU-side pre/post-processing; not
+  measured yet. It is fast enough for Phase 1. Revisit before the Phase 4 full benchmark.
+- The top-row totals come from 5 s scrapes, so after a kill they are approximate (822 windows emitted against roughly
+  950 actually emitted: whatever the dead TaskManager did after its last scrape is lost). The scorer's counts in
+  section 3 are exact.
+
+## 5. Still open for Phase 1
+
 - **Iceberg sink** (`calm.scores`, exactly-once): not built yet. Acceptance: repeat the TaskManager kill and find
   no duplicate (run_id, series_id, ts) rows in the table.
