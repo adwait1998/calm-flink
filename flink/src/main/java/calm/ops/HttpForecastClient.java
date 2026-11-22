@@ -32,9 +32,12 @@ public class HttpForecastClient implements ForecastClient {
     }
 
     @Override
-    public CompletableFuture<ForecastResponse> forecast(String seriesId, double[] context, int horizon,
-                                                        String modelVersionHint) {
+    public CompletableFuture<ForecastResponse> forecast(String runId, String seriesId, double[] context,
+                                                        int horizon, String modelVersionHint) {
         ObjectNode body = Json.MAPPER.createObjectNode();
+        if (runId != null) {
+            body.put("run_id", runId);
+        }
         body.put("series_id", seriesId);
         ArrayNode ctx = body.putArray("context");
         for (double v : context) {

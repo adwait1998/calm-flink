@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 
-OPTIONAL_ROW_MARK = "(Phase 2)"   # panels under such a row only have data when that phase ran
+OPTIONAL_ROW_MARKS = ("(Phase 2)", "(Phase 3)")   # panels under such rows only have data when that phase ran
 
 
 def iter_targets(dashboard: dict, with_row: bool = False):
@@ -86,7 +86,7 @@ def check(dashboard_path: Path, prom: str, start: float, end: float) -> list[dic
     range_s = max(60, int(end - start))
     for title, ref, expr, row_title in iter_targets(dash, with_row=True):
         row = {"panel": title, "ref": ref, "series": 0, "points": 0, "error": "",
-               "optional": OPTIONAL_ROW_MARK in row_title}
+               "optional": any(m in row_title for m in OPTIONAL_ROW_MARKS)}
         try:
             res = query_range(prom, render(expr, range_s), start, end)
             row["series"] = len(res)

@@ -1,5 +1,7 @@
 # Phase 1 end to end (see docs/IMPLEMENTATION_PLAN.md section 5). Launched by phase1.cmd.
 # With -Judge it runs Phase 2 instead (section 6): the LLM judge on every flagged point.
+# With -Finetune it runs Phase 3 (section 7): batches -> fine-tune worker -> model hot swap, then
+# the final model is scored on the hold-out. -KillWorkerAt N kills the worker mid-training once.
 # Steps: docker check -> build jar (Maven in Docker) -> compose up -> topics -> python deps
 #        -> model server (native, GPU) -> submit Flink job -> replay -> score -> cancel job
 param(
@@ -18,7 +20,12 @@ param(
     [switch]$Judge,                  # Phase 2: LLM judge on flagged points (verdicts -> calm.verdicts)
     [string]$Portion = "all",        # all | train (first 80% of each series)
     [string]$JudgeLlm = "",          # override CALM_JUDGE_LLM: anthropic | heuristic (free dry run)
-    [switch]$SkipGolden              # skip the judge's golden cases
+    [switch]$SkipGolden,             # skip the judge's golden cases
+    [double]$MinFreeC = 5,           # refuse to start with less free space (GB) on C:
+    [switch]$Finetune,               # Phase 3 (implies -Judge and -Portion train)
+    [int]$BatchSize = 1024,          # N (D-26)
+    [string]$WorkerDevice = "cpu",   # D-29
+    [int]$KillWorkerAt = 0           # seconds after the replay starts: kill the worker at its next training
 )
 $ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -30,7 +37,9 @@ $log = Join-Path $logDir "$LogName-latest.log"
 $status = Join-Path $logDir "$LogName-status.txt"
 Set-Content -Path $log -Value "" -Encoding UTF8
 Set-Content -Path $status -Value "RUNNING $(Get-Date -Format s)" -Encoding UTF8
-if (-not $RunId) { $RunId = $(if ($Judge) { "p2-" } else { "p1-" }) + (Get-Date -Format "yyyyMMdd-HHmmss") }
+if ($Finetune) { $Judge = [switch]$true; if ($Portion -eq "all") { $Portion = "train" } }
+if (-not $RunId) { $RunId = $(if ($Finetune) { "p3-" } elseif ($Judge) { "p2-" } else { "p1-" }) + (Get-Date -Format "yyyyMMdd-HHmmss") }
+$phaseDir = if ($Finetune) { "phase3" } else { "phase2" }
 
 function Log([string]$msg) {
     $line = "[$(Get-Date -Format HH:mm:ss)] $msg"
@@ -55,6 +64,7 @@ function Fail([string]$step) {
     Log "FAILED: $step"
     Set-Content -Path $status -Value "FAILED $step $(Get-Date -Format s)" -Encoding UTF8
     if ($script:modelProc -and -not $KeepModelServer) { Stop-Process -Id $script:modelProc.Id -Force -ErrorAction SilentlyContinue }
+    if ($script:workerProc) { Stop-Process -Id $script:workerProc.Id -Force -ErrorAction SilentlyContinue }
     exit 1
 }
 function Wait-Until([string]$what, [scriptblock]$cond, [int]$seconds) {
@@ -71,6 +81,12 @@ function Http-Ok([string]$url) {
 }
 
 Log "run id: $RunId   set: $Set   portion: $Portion   late fraction: $LateFraction   judge: $Judge"
+# Everything we write is on E:, but Windows grows its page file on C: under memory pressure.
+function Free-C { [math]::Round((Get-PSDrive -Name C).Free / 1GB, 1) }
+$cStart = Free-C
+Log "C: free ${cStart} GB"
+if ($cStart -lt $MinFreeC) { Log "C: has under $MinFreeC GB free: free space or move the page file first (scripts\disk-check.cmd)"; Fail "c-drive-low" }
+if ($cStart -lt 10) { Log "warning: C: is under 10 GB free" }
 $py = Join-Path $repo ".venv\Scripts\python.exe"
 $uv = Join-Path $repo ".tools\Scripts\uv.exe"
 if (-not (Test-Path $py)) { Fail "python-env-missing (run scripts\run-phase0.cmd once first)" }
@@ -126,22 +142,33 @@ if (-not (Wait-Until "taskmanager registered" {
 #        (Docker's disk image may sit on a nearly full C: drive).
 Capture "docker" @("compose", "exec", "-T", "redpanda", "rpk", "cluster", "config", "set", "log_segment_size", "16777216") | Out-Null
 foreach ($t in @(@("ts.raw", 4), @("anomaly.scores", 4), @("ts.late", 1), @("forecast.failed", 1), @("run.control", 1),
-                 @("judge.verdicts", 4))) {
+                 @("judge.verdicts", 4), @("finetune.batches", 4), @("model.versions", 1))) {
     $o = Capture "docker" @("compose", "exec", "-T", "redpanda", "rpk", "topic", "create", $t[0], "-p", "$($t[1])", "-r", "1",
                             "-c", "retention.ms=86400000", "-c", "segment.bytes=16777216")
     Log "topic $($t[0]): $(if ($o -match 'OK|already exists|TOPIC_ALREADY_EXISTS') { 'ok' } else { $o })"
 }
 
 # --- 5. Python deps for streaming + model server
-& $py -c "import confluent_kafka, calm_model_server, fastapi" 2>$null
+& $py -c "import confluent_kafka, calm_model_server, fastapi, calm_finetune" 2>$null
 if ($LASTEXITCODE -ne 0) {
-    $rc = Run $uv @("pip", "install", "-p", $py, "-e", "$repo\bench[timesfm,dev,stream]", "-e", "$repo\model-server[dev]")
+    $rc = Run $uv @("pip", "install", "-p", $py, "-e", "$repo\bench[timesfm,dev,stream]", "-e", "$repo\model-server[dev]",
+                    "-e", "$repo\finetune-worker[dev,kafka]")
     if ($rc -ne 0) { Fail "python-deps" }
 }
 
 # --- 6. Model server on the host GPU (127.0.0.1 only: no firewall prompt; Docker Desktop
 #        forwards host.docker.internal to the host's loopback)
 $script:modelProc = $null
+if ($Finetune) {
+    # The server must watch model.versions for this run: replace any server left running.
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match "calm_model_server" } |
+        ForEach-Object { Log "stopping model server left running (pid $($_.ProcessId))"; Stop-Process -Id $_.ProcessId -Force }
+    Start-Sleep -Seconds 2
+    $env:CALM_VERSIONS_BOOTSTRAP = "localhost:19092"; $env:CALM_VERSIONS_RUN_ID = $RunId
+} else {
+    $env:CALM_VERSIONS_BOOTSTRAP = ""; $env:CALM_VERSIONS_RUN_ID = ""
+}
 if (-not (Http-Ok "http://127.0.0.1:8000/health")) {
     $env:CALM_HOST = "127.0.0.1"; $env:CALM_PORT = "8000"
     & $py -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" 2>$null
@@ -186,6 +213,33 @@ if ($Judge) {
     }
 }
 
+# --- 6c. Phase 3: the fine-tune worker (native: it trains on this machine, D-29)
+$script:workerProc = $null
+$statusFile = Join-Path $logDir "finetune-status.json"
+function Start-Worker([string]$tag) {
+    Remove-Item $statusFile -ErrorAction SilentlyContinue
+    $wOut = Join-Path $logDir "finetune-worker$tag.log"; $wErr = Join-Path $logDir "finetune-worker$tag.err.log"
+    $wArgs = @("-m", "calm_finetune", "worker", "--bootstrap", "localhost:19092", "--device", $WorkerDevice,
+               "--metrics-port", "8002", "--status", $statusFile, "--run-id", $RunId)
+    Log ("> (background) " + $py + " " + ($wArgs -join " ") + "  (log: $wErr)")
+    $script:workerProc = Start-Process -FilePath $py -ArgumentList $wArgs -PassThru -NoNewWindow `
+        -RedirectStandardOutput $wOut -RedirectStandardError $wErr
+    if (-not (Wait-Until "fine-tune worker" { Test-Path $statusFile } 180)) {
+        Get-Content $wErr -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Log "  $_" }
+        Fail "finetune-worker"
+    }
+}
+function Worker-State {
+    try { (Get-Content $statusFile -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { $null }
+}
+if ($Finetune) {
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match "calm_finetune worker" } |
+        ForEach-Object { Log "stopping worker left running (pid $($_.ProcessId))"; Stop-Process -Id $_.ProcessId -Force }
+    Start-Worker ""
+    Log "fine-tune worker: $((Worker-State).state)"
+}
+
 # --- 7. Submit the job (cancel leftovers from earlier runs first: this is a dev cluster)
 try {
     (Invoke-RestMethod "http://localhost:8081/jobs").jobs | Where-Object { $_.status -in @("RUNNING", "RESTARTING", "CREATED") } |
@@ -199,6 +253,8 @@ $jobArgs = @("compose", "exec", "-T", "--user", "flink", "jobmanager", "flink", 
              "--model-server", "http://host.docker.internal:8000", "--start-ms", "$startMs")
 if (-not $NoIceberg) { $jobArgs += @("--iceberg-warehouse", "file:///warehouse") }
 if ($Judge) { $jobArgs += @("--judge", "http://judge:8001") }
+if ($Finetune) { $jobArgs += @("--batch-mode", "window", "--batch-size", "$BatchSize") }
+elseif ($Judge) { $jobArgs += @("--batch-mode", "off") }
 $sub = Capture "docker" $jobArgs
 if ($sub -notmatch "JobID ([0-9a-f]{32})") { Fail "job-submit" }
 $jobId = $Matches[1]
@@ -211,7 +267,30 @@ Start-Sleep -Seconds 5   # let the Kafka source finish partition discovery
 $replayArgs = @("-m", "calm_bench", "replay", "--set", $Set, "--run-id", $RunId,
                 "--max-lateness", "$MaxLateness", "--late-fraction", "$LateFraction", "--speed", "$Speed",
                 "--portion", $Portion)
-if ($KillTaskManagerAt -gt 0) {
+$script:killedBatch = $null
+if ($KillWorkerAt -gt 0) {
+    # Replay in the background; once the worker is training (after KillWorkerAt s), kill it hard,
+    # restart it, and check later that the batch was trained exactly once more (plan §7 acceptance).
+    $rOut = Join-Path $logDir "$LogName-replay.log"; $rErr = Join-Path $logDir "$LogName-replay.err.log"
+    Log ("> (background) " + $py + " " + ($replayArgs -join " "))
+    $rp = Start-Process -FilePath $py -ArgumentList $replayArgs -PassThru -NoNewWindow `
+        -RedirectStandardOutput $rOut -RedirectStandardError $rErr
+    $null = $rp.Handle
+    Start-Sleep -Seconds $KillWorkerAt
+    if (Wait-Until "worker training" { $w = Worker-State; $w -and $w.state -eq "training" } 1800) {
+        $w = Worker-State
+        Start-Sleep -Seconds 20                 # well into the training step
+        $script:killedBatch = $w.batch_id
+        Log "killing the fine-tune worker (pid $($script:workerProc.Id)) while it trains $($w.batch_id)"
+        Stop-Process -Id $script:workerProc.Id -Force
+        Start-Sleep -Seconds 10
+        Start-Worker "-2"
+        Log "fine-tune worker restarted"
+    } else { Log "worker never started training: no kill" }
+    $rp.WaitForExit()
+    Get-Content $rOut -ErrorAction SilentlyContinue | ForEach-Object { Log "  replay: $_" }
+    if ($rp.ExitCode -ne 0) { Get-Content $rErr -Tail 20 | ForEach-Object { Log "  $_" }; Fail "replay (exit $($rp.ExitCode))" }
+} elseif ($KillTaskManagerAt -gt 0) {
     # Replay in the background, kill the TaskManager mid-stream, bring it back, and let the
     # job restore from its last checkpoint.
     $rOut = Join-Path $logDir "$LogName-replay.log"; $rErr = Join-Path $logDir "$LogName-replay.err.log"
@@ -268,7 +347,7 @@ if ($Judge) {
         Log "judge report skipped: it reads calm.verdicts (drop -NoIceberg)"
     } else {
         # Waits until every flagged point of the run has its verdict committed to calm.verdicts.
-        $jrRc = Run "docker" @("compose", "run", "--rm", "scorer", "judge-report", "--run-id", $RunId)
+        $jrRc = Run "docker" @("compose", "run", "--rm", "scorer", "judge-report", "--run-id", $RunId, "--phase", $phaseDir)
         Log "judge report exit code: $jrRc (0 = exactly one verdict per flagged point)"
         if ($scoreRc -eq 0 -and $jrRc -ne 0) { $scoreRc = 20 + $jrRc }
     }
@@ -281,6 +360,26 @@ if ($DumpMetrics) {
         Set-Content -Path $mf -Value $names -Encoding UTF8
         Log "wrote $($names.Count) metric names to $mf"
     } catch { Log "metric dump failed: $_" }
+}
+
+# --- 8b. Phase 3: wait for the last fine-tunes and swaps, record the final models
+if ($Finetune) {
+    $outDir = Join-Path $repo "runs\phase3\$RunId"
+    $rc = Run $py @("-m", "calm_finetune", "wait", "--run-id", $RunId, "--status", $statusFile, "--timeout", "5400",
+                    "--out", (Join-Path $outDir "final_models.json"))
+    Log "wait exit code: $rc (0 = every batch trained and every final version serving)"
+    if ($scoreRc -eq 0 -and $rc -ne 0) { $scoreRc = 30 + $rc }
+    $rc = Run "docker" @("compose", "run", "--rm", "scorer", "version-timeline", "--run-id", $RunId)
+    if ($script:killedBatch) {
+        $fm = Get-Content (Join-Path $outDir "final_models.json") -Raw | ConvertFrom-Json
+        $att = @($fm.attempts.$($script:killedBatch))
+        $nv = @($fm.versions | Where-Object { $_.batch_id -eq $script:killedBatch }).Count
+        $outcomes = ($att | ForEach-Object { if ($_.outcome) { $_.outcome } else { "killed" } }) -join ","
+        Log "kill check: batch $($script:killedBatch): attempts $outcomes; versions $nv"
+        $okAttempts = @($att | Where-Object { $_.outcome -eq "ok" }).Count
+        if ($nv -ne 1 -or $okAttempts -ne 1 -or $att.Count -ne 2) { Log "kill check FAILED"; if ($scoreRc -eq 0) { $scoreRc = 40 } }
+        else { Log "kill check passed: trained once after the restart, not twice" }
+    }
 }
 
 # --- 9. Job metrics snapshot + cancel
@@ -299,8 +398,17 @@ $exc = $null
 try { $exc = (Invoke-RestMethod "http://localhost:8081/jobs/$jobId/exceptions")."root-exception" } catch { }
 if ($exc) { Log "job root exception: $exc" }
 Run "docker" @("compose", "exec", "-T", "jobmanager", "flink", "cancel", $jobId) | Out-Null
+if ($script:workerProc) { Stop-Process -Id $script:workerProc.Id -Force -ErrorAction SilentlyContinue; Log "fine-tune worker stopped" }
 if ($script:modelProc -and -not $KeepModelServer) { Stop-Process -Id $script:modelProc.Id -Force -ErrorAction SilentlyContinue; Log "model server stopped" }
+if ($Finetune) {
+    # The final model on the hold-out (D-10), with the GPU to itself now
+    Start-Sleep -Seconds 3
+    $rc = Run $py @("-m", "calm_bench", "final-auc", "--run-id", $RunId, "--set", $Set)
+    Log "final-auc exit code: $rc"
+    if ($scoreRc -eq 0 -and $rc -ne 0) { $scoreRc = 50 + $rc }
+}
 
+Log "C: free $(Free-C) GB (${cStart} GB at the start)"
 Log "phase exit code: $scoreRc (0 = every check passed)"
 Set-Content -Path $status -Value "DONE rc=$scoreRc run=$RunId $(Get-Date -Format s)" -Encoding UTF8
 exit $scoreRc

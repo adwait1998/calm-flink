@@ -10,6 +10,9 @@ scrape_configs:
   - job_name: judge
     static_configs:
       - targets: ["judge:8001"]
+  - job_name: finetune-worker
+    static_configs:
+      - targets: ["host.docker.internal:8002"]
   - job_name: redpanda
     metrics_path: /public_metrics
     static_configs:

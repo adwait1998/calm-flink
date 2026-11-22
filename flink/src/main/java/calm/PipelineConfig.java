@@ -38,6 +38,11 @@ public class PipelineConfig implements Serializable {
     // A slow judge back-pressures the whole job; unaligned checkpoints keep completing meanwhile.
     public boolean unalignedCheckpoints = false;
     public int tolerableCheckpointFailures = 5;
+    // Phase 3: batches for fine-tuning and the model versions coming back (D-26)
+    public String batchMode = "off";       // off | window | strict; window when the judge is on
+    public int batchSize = 1024;           // N (D-26)
+    public String batchTopic = "finetune.batches";
+    public String versionTopic = "model.versions";
 
     public static PipelineConfig fromArgs(String[] args) {
         ParameterTool p = ParameterTool.fromArgs(args);
@@ -72,6 +77,10 @@ public class PipelineConfig implements Serializable {
         c.judgeRetries = p.getInt("judge-retries", c.judgeRetries);
         c.unalignedCheckpoints = p.getBoolean("unaligned-checkpoints", !c.judgeUrl.isEmpty());
         c.tolerableCheckpointFailures = p.getInt("tolerable-checkpoint-failures", c.tolerableCheckpointFailures);
+        c.batchMode = p.get("batch-mode", c.judgeUrl.isEmpty() ? "off" : "window");
+        c.batchSize = p.getInt("batch-size", c.batchSize);
+        c.batchTopic = p.get("batch-topic", c.batchTopic);
+        c.versionTopic = p.get("version-topic", c.versionTopic);
         return c;
     }
 }

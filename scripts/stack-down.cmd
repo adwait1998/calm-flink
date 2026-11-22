@@ -1,5 +1,6 @@
 @echo off
-rem Stop the Phase 1 containers (data in the Flink checkpoint volume is kept).
+rem Stop every container of the stack, judge and tools included (volumes are kept) -> runs\logs\stack-down.log
 cd /d "%~dp0.."
-docker compose down
-pause
+echo stack-down %date% %time% > runs\logs\stack-down.log
+docker compose --profile judge --profile tools down >> runs\logs\stack-down.log 2>&1
+echo done rc=%errorlevel% >> runs\logs\stack-down.log

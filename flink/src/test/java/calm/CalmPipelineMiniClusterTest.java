@@ -1,5 +1,7 @@
 package calm;
 
+import calm.model.FinetuneBatch;
+import calm.model.ModelVersion;
 import calm.model.RawPoint;
 import calm.model.ScoredPoint;
 import calm.model.Verdict;
@@ -23,7 +25,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -35,6 +39,7 @@ class CalmPipelineMiniClusterTest {
     final AtomicInteger requests = new AtomicInteger();
     final AtomicInteger judgeRequests = new AtomicInteger();
     volatile boolean fail = false;
+    final Set<String> hintsSeen = ConcurrentHashMap.newKeySet();
 
     @BeforeEach
     void startServer() throws Exception {
@@ -52,7 +57,10 @@ class CalmPipelineMiniClusterTest {
                 double last = ctx.get(ctx.size() - 1).asDouble();
                 int h = req.get("horizon").asInt();
                 ObjectNode r = M.createObjectNode();
-                r.put("model_version", "base");
+                // a server that has every hinted version loaded: it serves the hint
+                String served = req.hasNonNull("model_version_hint") ? req.get("model_version_hint").asText() : "base";
+                hintsSeen.add(served);
+                r.put("model_version", served);
                 double[][] q = {{-1, -0.5, 0.5, 1}};
                 String[] names = {"q20", "q30", "q70", "q80"};
                 for (int k = 0; k < 4; k++) {
@@ -62,7 +70,7 @@ class CalmPipelineMiniClusterTest {
                 ArrayNode p = r.putArray("point");
                 for (int i = 0; i < h; i++) p.add(last);
                 body = r.toString().getBytes(StandardCharsets.UTF_8);
-                ex.getResponseHeaders().add("X-Served-Version", "base");
+                ex.getResponseHeaders().add("X-Served-Version", served);
             }
             ex.getResponseHeaders().add("Content-Type", "application/json");
             ex.sendResponseHeaders(status, body.length);
@@ -157,6 +165,47 @@ class CalmPipelineMiniClusterTest {
             assertEquals(v.ts % 2 == 0 ? Verdict.KEEP : Verdict.REMOVE, v.decision);
             assertEquals(flagged.get(v.ts).actual, v.actual, 0.0);
         }
+    }
+
+    @Test
+    void keepPointsCloseNonOverlappingBatches() throws Exception {
+        PipelineConfig c = config();
+        c.batchMode = "window";
+        c.batchSize = 200;
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.createLocalEnvironment(1);
+        List<RawPoint> in = series("a", 1000, "r1");
+        DataStream<RawPoint> pts = env.fromCollection(in).assignTimestampsAndWatermarks(CalmPipeline.watermarks(c));
+        ModelVersion v = new ModelVersion();
+        v.runId = "r1";
+        v.seriesId = "a";
+        v.modelVersion = "v1";
+        ModelVersion other = new ModelVersion();
+        other.runId = "r0";
+        other.seriesId = "a";
+        other.modelVersion = "v9";                  // another run's version: ignored
+        DataStream<ModelVersion> versions = env.fromData(v, other);
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        CalmPipeline.Outputs out = CalmPipeline.build(pts, c, new HttpForecastClient(url, 10_000),
+                new HttpJudgeClient(url, 10_000), versions);
+        List<FinetuneBatch> got = new ArrayList<>();
+        try (CloseableIterator<FinetuneBatch> it = out.batches.executeAndCollect()) {
+            it.forEachRemaining(got::add);
+        }
+        assertFalse(got.isEmpty(), "no batch formed");
+        long lastEnd = -1;
+        for (FinetuneBatch b : got) {
+            assertEquals(200, b.values.length);
+            assertEquals(b.startTs + 199, b.endTs);
+            assertTrue(b.startTs > lastEnd, "overlap at " + b.startTs);
+            assertTrue(b.startTs >= 128);
+            assertEquals(0, b.endTs % 2, "batch must end at a KEEP point (even ts)");
+            assertTrue(b.keep >= 1 && b.flagged == b.keep + b.replaced);
+            assertEquals("r1/a/" + b.endTs, b.batchId);
+            lastEnd = b.endTs;
+        }
+        // Flink does not order a two-input operator's inputs, so whether v1 arrives before the
+        // windows is up to the scheduler here; ModelVersionHintFunctionTest checks the hint itself.
+        assertFalse(hintsSeen.contains("v9"), "another run's version reached a request");
     }
 
     static List<RawPoint> series(String id, int n, String runId) {

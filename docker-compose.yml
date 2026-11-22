@@ -135,6 +135,7 @@ services:
       CALM_JUDGE_OLLAMA_MODEL: ${CALM_JUDGE_OLLAMA_MODEL:-qwen3:4b}
       CALM_JUDGE_OLLAMA_URL: ${CALM_JUDGE_OLLAMA_URL:-http://host.docker.internal:11434}
       CALM_JUDGE_CACHE: /data/judge-cache.sqlite
+      CALM_JUDGE_CONCURRENCY: ${CALM_JUDGE_CONCURRENCY:-32}
     volumes:
       - judge-cache:/data
     ports:

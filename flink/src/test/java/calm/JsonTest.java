@@ -63,4 +63,25 @@ class JsonTest {
         assertFalse(n.has("point"));
         assertEquals("s", n.get("series_id").asText());
     }
+
+    @Test
+    void finetuneBatchAndModelVersionJson() throws Exception {
+        calm.model.FinetuneBatch b = new calm.model.FinetuneBatch();
+        b.runId = "r"; b.seriesId = "s"; b.batchId = "r/s/9"; b.mode = "window";
+        b.startTs = 0; b.endTs = 9; b.interval = 1; b.values = new double[]{0.1, 2.5e-7, 1e300};
+        b.flagged = 2; b.keep = 1; b.replaced = 1; b.modelVersion = "base";
+        var n = calm.io.Json.MAPPER.readTree(calm.io.Json.finetuneBatch(b));
+        assertEquals("r/s/9", n.get("batch_id").asText());
+        assertEquals(2.5e-7, n.get("values").get(1).asDouble(), 0.0);
+        assertEquals(1e300, n.get("values").get(2).asDouble(), 0.0);
+        assertEquals("base", n.get("base_model_version").asText());
+        var v = calm.io.Json.parseModelVersion(
+                "{\"run_id\":\"r\",\"series_id\":\"s\",\"model_version\":\"v2\",\"parent_version\":\"v1\"}"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("r/s", v.key());
+        assertEquals("v2", v.modelVersion);
+        assertEquals("v1", v.parentVersion);
+        assertNull(calm.io.Json.parseModelVersion("{\"series_id\":\"s\"}".getBytes()));
+        assertNull(calm.io.Json.parseModelVersion("nope".getBytes()));
+    }
 }

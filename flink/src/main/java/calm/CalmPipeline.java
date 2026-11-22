@@ -2,32 +2,37 @@ package calm;
 
 import calm.model.AnomalyCandidate;
 import calm.model.CleanPoint;
+import calm.model.FinetuneBatch;
 import calm.model.ForecastedWindow;
 import calm.model.JudgeRequest;
+import calm.model.ModelVersion;
 import calm.model.RawPoint;
 import calm.model.ScoredPoint;
 import calm.model.Verdict;
 import calm.model.Window;
 import calm.ops.AnomalyScoreFunction;
 import calm.ops.DelayedJudgeFunction;
+import calm.ops.FinetuneBatchFunction;
 import calm.ops.ForecastAsyncFunction;
 import calm.ops.ForecastClient;
 import calm.ops.JudgeAsyncFunction;
 import calm.ops.JudgeClient;
+import calm.ops.ModelVersionHintFunction;
 import calm.ops.OrderedBufferFunction;
 import calm.ops.RouteVerdictFunction;
+import calm.ops.StreamWatermarks;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.streaming.api.datastream.AsyncDataStream;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 
-import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
 /**
  * The job graph, independent of Kafka so tests can drive it from a collection:
  * ordered buffer -> async forecast -> score (Phase 1) -> delayed judgment -> async LLM judge ->
- * KEEP/REMOVE routing (Phase 2, when a judge client is given).
+ * KEEP/REMOVE routing (Phase 2, when a judge client is given) -> batches for fine-tuning, with model
+ * versions broadcast back into the forecast requests (Phase 3, when batching is on).
  */
 public final class CalmPipeline {
     private CalmPipeline() {}
@@ -41,15 +46,19 @@ public final class CalmPipeline {
         public final DataStream<Verdict> verdicts;
         public final DataStream<CleanPoint> keep;
         public final DataStream<CleanPoint> cleaned;
+        /** Phase 3 (null unless batching is on): batches for the fine-tune worker. */
+        public final DataStream<FinetuneBatch> batches;
 
         Outputs(DataStream<ScoredPoint> scored, DataStream<RawPoint> late, DataStream<ForecastedWindow> failed,
-                DataStream<Verdict> verdicts, DataStream<CleanPoint> keep, DataStream<CleanPoint> cleaned) {
+                DataStream<Verdict> verdicts, DataStream<CleanPoint> keep, DataStream<CleanPoint> cleaned,
+                DataStream<FinetuneBatch> batches) {
             this.scored = scored;
             this.late = late;
             this.failed = failed;
             this.verdicts = verdicts;
             this.keep = keep;
             this.cleaned = cleaned;
+            this.batches = batches;
         }
     }
 
@@ -59,10 +68,11 @@ public final class CalmPipeline {
      */
     public static WatermarkStrategy<RawPoint> watermarks(PipelineConfig c) {
         final String runId = c.runId;
-        WatermarkStrategy<RawPoint> s = WatermarkStrategy
-                .<RawPoint>forBoundedOutOfOrderness(Duration.ofMillis(c.maxOutOfOrder * c.interval))
+        final long outOfOrderMs = c.maxOutOfOrder * c.interval;
+        final long idleMs = c.idleSeconds * 1000L;
+        return WatermarkStrategy
+                .<RawPoint>forGenerator(ctx -> new StreamWatermarks(outOfOrderMs, idleMs, System::currentTimeMillis))
                 .withTimestampAssigner((p, previous) -> runId.equals(p.runId) ? p.ts : Long.MIN_VALUE);
-        return c.idleSeconds > 0 ? s.withIdleness(Duration.ofSeconds(c.idleSeconds)) : s;
     }
 
     /** Phase 1 graph (no judge). */
@@ -70,9 +80,18 @@ public final class CalmPipeline {
         return build(points, c, client, null);
     }
 
-    /** {@code points} must already carry timestamps and watermarks from {@link #watermarks}. */
+    /** Phase 2 graph (no model versions coming back). */
     public static Outputs build(DataStream<RawPoint> points, PipelineConfig c, ForecastClient client,
                                 JudgeClient judge) {
+        return build(points, c, client, judge, null);
+    }
+
+    /**
+     * {@code points} must already carry timestamps and watermarks from {@link #watermarks};
+     * {@code versions} (may be null) must not hold back event time (see CalmJob).
+     */
+    public static Outputs build(DataStream<RawPoint> points, PipelineConfig c, ForecastClient client,
+                                JudgeClient judge, DataStream<ModelVersion> versions) {
         final String runId = c.runId;
         DataStream<RawPoint> mine = points
                 .filter(p -> runId.equals(p.runId) && !p.eos)
@@ -83,9 +102,17 @@ public final class CalmPipeline {
                 .process(new OrderedBufferFunction(c.contextLen, c.horizon, c.stride, c.interval))
                 .name("ordered-buffer")
                 .uid("ordered-buffer");
+        DataStream<Window> toForecast = windows;
+        if (versions != null) {
+            toForecast = windows
+                    .connect(versions.broadcast(ModelVersionHintFunction.VERSIONS))
+                    .process(new ModelVersionHintFunction(runId))
+                    .name("model-version-hint")
+                    .uid("model-version-hint");
+        }
 
         DataStream<ForecastedWindow> forecasted = AsyncDataStream.unorderedWait(
-                        windows,
+                        toForecast,
                         new ForecastAsyncFunction(client, c.horizon, c.maxRetries, c.backoffMs),
                         c.asyncTimeoutMs, TimeUnit.MILLISECONDS, c.asyncCapacity)
                 .name("forecast")
@@ -98,7 +125,7 @@ public final class CalmPipeline {
         DataStream<RawPoint> late = windows.getSideOutput(OrderedBufferFunction.LATE);
         DataStream<ForecastedWindow> failed = scored.getSideOutput(AnomalyScoreFunction.FAILED);
         if (judge == null) {
-            return new Outputs(scored, late, failed, null, null, null);
+            return new Outputs(scored, late, failed, null, null, null, null);
         }
 
         DataStream<AnomalyCandidate> candidates = scored.getSideOutput(AnomalyScoreFunction.CANDIDATES);
@@ -118,8 +145,17 @@ public final class CalmPipeline {
                 .process(new RouteVerdictFunction())
                 .name("route-verdicts")
                 .uid("route-verdicts");
+        DataStream<FinetuneBatch> batches = null;
+        if (!"off".equals(c.batchMode)) {
+            batches = scored.keyBy(p -> p.seriesId)
+                    .connect(routed.keyBy(v -> v.seriesId))
+                    .process(new FinetuneBatchFunction(c.batchMode, c.batchSize, c.judgeContext, c.horizon,
+                            c.stride, c.interval))
+                    .name("finetune-batches")
+                    .uid("finetune-batches");
+        }
         return new Outputs(scored, late, failed, routed,
                 routed.getSideOutput(RouteVerdictFunction.KEEP),
-                routed.getSideOutput(RouteVerdictFunction.CLEANED));
+                routed.getSideOutput(RouteVerdictFunction.CLEANED), batches);
     }
 }

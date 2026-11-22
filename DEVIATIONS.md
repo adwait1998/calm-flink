@@ -316,3 +316,94 @@ references are to that version.
   for Phase 5's extension, measured by its effect on AUC. Changing the prompt is tuning, which the rules
   hold until Phase 5. A v2 gets its own cache keys, so v1's verdicts stay replayable.
 
+## D-26 — Batching for fine-tuning: the window reading, N = 1024 (Phase 3)
+- **Paper:** the batching step "only emits a batch when it has collected a full, continuous sequence
+  of a predefined length" N of KEEP data (§3.6); N is not given.
+- **Why not the literal reading:** a run of N consecutive KEEP points never forms. On WSD_94's first
+  80% the longest run of flagged points is 85 (Phase 2), and a TimesFM training window needs at least
+  640 points (512 context + 128 targets, D-27). The strict reading is implemented
+  (`--batch-mode strict`, tested) but not used for results.
+- **Chosen (the plan's fallback, §7.1):** a batch is the N points of the cleaned stream (paper §3.5:
+  REMOVE points replaced by their forecast, KEEP and unflagged points as they are) ending at a KEEP
+  point. Batches do not overlap, and the first needs N scored points of history. KEEP is the trigger:
+  "only validated pattern shifts are used to update the model".
+- **N = 1024** (supersedes D-05's 512, which gives no training window at all): the smallest power of
+  two that leaves validation windows at the inference context (D-27).
+- **Deterministic:** a KEEP point is considered only once the watermark passes the end of the window
+  holding ts + 25, when every verdict and scored point up to it has arrived, and candidates are taken
+  in timestamp order, so the batches do not depend on the order verdicts come back in
+  (`FinetuneBatchFunction`).
+
+## D-27 — Fine-tune windows and the 80/20 split (Phase 3)
+- **Paper:** an 80/20 train/validation split of the batch (§3.6), with "the TimesFM training routine".
+- **Chosen:** the routine's example splits the raw points 80/20 and slides context + horizon windows
+  inside each part; with a 512-point context the validation part of a 1,024-point batch (205 points)
+  holds no window. So the split is by target position: a training window's 128 targets lie in the
+  first 80%, a validation window's in the last 20%; each context is the 512 points before its
+  targets and may reach into the training part, as it does at forecast time. 1,024 points give 180
+  training and 78 validation windows (stride 1). Context 512 = inference (D-02); horizon 128 = TimesFM
+  1.0's output patch, which the routine's loss needs.
+
+## D-28 — Fine-tune optimizer and loss (Phase 3)
+- **Paper:** "the TimesFM training routine", no settings.
+- **Chosen:** `TimesFMFinetuner` from timesfm==1.3.0 unchanged, so its optimizer is `torch.optim.Adam`
+  with weight decay 0.01, not AdamW as D-06 says. Loss: MSE on the mean of the last output patch plus
+  the quantile loss (`use_quantile_loss=True`, as in the routine's own example; the anomaly band is
+  built from quantiles). lr 1e-5, batch 8, 1 epoch as D-06. The shuffle is seeded (0).
+
+## D-29 — Where fine-tuning runs: full fine-tune on the CPU (Phase 3)
+- **Paper:** not stated (cloud GPUs, presumably).
+- **Measured** on the laptop, one 1,024-point WSD_94 batch, 1 epoch (`scripts\finetune-probe.cmd`):
+
+  | Configuration | Time | Peak memory | Validation loss |
+  |---|---|---|---|
+  | CPU, all 204M parameters | 84 s | 6.2 GB RAM (peak, in the Phase 3 run) | 79,353 → 61,264 |
+  | GPU, all parameters | 42 s | 3.8 GB of 4 GB VRAM | 79,353 → 61,247 |
+  | GPU, last 4 layers + output head | 11 s | 1.4 GB | 79,353 → 77,162 |
+
+- **Chosen:** full fine-tune on the CPU in a native worker process (`calm_finetune`). The GPU cannot
+  hold a full fine-tune next to the model server, and training only the top layers barely moves the
+  model; CPU and GPU full fine-tunes end in the same place. `--device cuda` and
+  `--trainable last:<k>` remain options.
+
+## D-30 — Model files, the hot swap and its timing (Phase 3)
+- **Paper:** writes `timesfm_finetuned_{timestamp}.pth` to a bucket; a side input carries the
+  latest path and a callback reloads the weights in flight (§3.3, §3.6).
+- **Chosen:** files under `models/<run>/<series>/` (no object store, like D-22), named as in the
+  paper; `model.versions` on Kafka carries the path. Versions are per run and series (v1, v2, ...),
+  each trained from the previous one (the first from the base model). The model server watches
+  `model.versions` (its own consumer, this run only): a series' first version is loaded beside the
+  base model; later ones are loaded on the CPU and copied into that model under the series' lock, so
+  the old version serves until the new one is ready and the GPU holds one copy per series (at most
+  two series models; least recently used are evicted). Flink also broadcasts `model.versions`
+  (broadcast state) and sends the latest version it has seen as a hint; scores record the version
+  the server actually used.
+- **Worker crash safety:** a batch counts as trained once its version is in the worker's SQLite
+  registry; a crash before that retrains it once, after that the version is re-published, and a
+  redelivered batch is skipped. Every attempt is recorded.
+- **Timing:** swaps happen in wall-clock time, as in the paper, so which points a new model scores
+  depends on how fast the worker trains relative to the replay. Phase 3 replays at 15 points/s so
+  that fine-tunes (about a minute each) land mid-stream. Runs are therefore not bit-reproducible the
+  way Phases 1 and 2 are; the verdict cache still makes unchanged prompts free.
+
+## D-31 — Watermarks after the end of the stream (Phase 3)
+- **Paper:** not applicable (Beam's runner handles this).
+- **Found:** in run `p3-20261121-162201` the replay's partitions all went quiet after the end of the
+  stream; Flink's `withIdleness` then marked the source idle while the async forecast and judge
+  operators still had requests in flight (the judge was the bottleneck). The idle status overtook
+  them, and the watermarks they released afterwards were dropped: their output watermarks stayed at
+  12,489 and 10,492 although every request had completed and their inputs were at end of stream. So
+  the end-of-stream timers never fired: 7 flagged points were never judged and the last batches
+  never formed.
+- **Chosen:** our own watermark generator for `ts.raw` (`StreamWatermarks`): bounded
+  out-of-orderness as before (D-08) and idleness for partitions without data (D-21), but a
+  partition that has seen this run's end-of-stream record never goes idle again. Another run's
+  records count neither as data nor as activity.
+
+## D-32 — Judge concurrency 32 (Phase 3)
+- **Was:** 8 calls at a time (D-24). With fine-tuned models flagging up to 60% of points, the judge
+  (about 160 calls a minute at 8) back-pressured the whole job for 20+ minutes.
+- **Chosen:** 32 at a time (`CALM_JUDGE_CONCURRENCY`, docker-compose). Still paced to 80% of the
+  account's per-minute limits (D-24), far above what 32 calls in flight reach (about 600 a minute).
+  Operational only: verdicts do not depend on it.
+

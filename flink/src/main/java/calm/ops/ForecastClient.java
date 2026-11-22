@@ -7,7 +7,9 @@ import java.util.concurrent.CompletableFuture;
 public interface ForecastClient extends Serializable {
     void open();
 
-    CompletableFuture<ForecastResponse> forecast(String seriesId, double[] context, int horizon,
+    /** The server picks the model for (runId, seriesId); the hint is the version Flink last saw
+     *  on model.versions, and the response says which version actually served (Phase 3). */
+    CompletableFuture<ForecastResponse> forecast(String runId, String seriesId, double[] context, int horizon,
                                                  String modelVersionHint);
 
     void close();

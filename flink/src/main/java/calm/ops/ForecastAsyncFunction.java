@@ -61,7 +61,7 @@ public class ForecastAsyncFunction extends RichAsyncFunction<Window, ForecastedW
     }
 
     private CompletableFuture<ForecastedWindow> attempt(Window w, int n) {
-        return client.forecast(w.seriesId, w.context, horizon, null)
+        return client.forecast(w.runId, w.seriesId, w.context, horizon, w.modelHint)
                 .thenApply(r -> toForecasted(w, r))
                 .exceptionallyCompose(err -> {
                     if (n >= maxRetries) {

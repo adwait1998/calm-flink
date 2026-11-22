@@ -93,6 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     jr.add_argument("--warehouse", default="/warehouse")
     jr.add_argument("--judge-url", default="http://judge:8001")
     jr.add_argument("--timeout", type=float, default=3600)
+    jr.add_argument("--phase", default="phase2", help="output folder under runs/ (phase2 | phase3)")
     sc = sub.add_parser("judge-spotcheck", help="Phase 2: plots of sampled verdicts for a hand check")
     sc.add_argument("--set", default="WSD_94")
     sc.add_argument("--run-id", required=True)
@@ -103,6 +104,19 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--set", default="WSD_94")
     st.add_argument("--run-id", required=True)
     st.add_argument("--warehouse", default="/warehouse")
+    kr = sub.add_parser("keep-runs", help="Phase 3: runs of consecutive KEEP verdicts (strict batching, D-26)")
+    kr.add_argument("--run-id", required=True)
+    kr.add_argument("--warehouse", default="/warehouse")
+    vt = sub.add_parser("version-timeline", help="Phase 3: which model version scored which points")
+    vt.add_argument("--run-id", required=True)
+    vt.add_argument("--warehouse", default="/warehouse")
+    fa = sub.add_parser("final-auc", help="Phase 3: hold-out AUC with each series' final fine-tuned model")
+    fa.add_argument("--run-id", required=True)
+    fa.add_argument("--set", default="WSD_94")
+    fa.add_argument("--final-models", type=Path, help="default: runs/phase3/<run>/final_models.json")
+    fa.add_argument("--baseline", type=Path, help="default: runs/baseline")
+    fa.add_argument("--device", default=None)
+    fa.add_argument("--all-versions", action="store_true", help="score the base model and every saved version")
     dc = sub.add_parser("check-dashboard", help="run every Grafana panel query against Prometheus")
     dc.add_argument("--dashboard", type=Path, default=Path("infra/grafana/dashboards/calm-pipeline.json"))
     dc.add_argument("--prom", default="http://localhost:9090")
@@ -159,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all(r.get("verdict") in ("exact", "near") for r in rows) else 3
     elif a.cmd == "judge-report":
         from .judge_report import run_report
-        s = run_report(a.run_id, a.warehouse, a.judge_url, runs_dir() / "phase2" / a.run_id, a.timeout)
+        s = run_report(a.run_id, a.warehouse, a.judge_url, runs_dir() / a.phase / a.run_id, a.timeout)
         ok = s["verdicts"] and not (s["missing"] or s["duplicates"] or s["unexpected"])
         return 0 if ok else 7
     elif a.cmd == "judge-spotcheck":
@@ -179,6 +193,19 @@ def main(argv: list[str] | None = None) -> int:
             st = ice.anomaly_stats([r for r in rows if r["series_id"] == name], int(s.ts[k]))
             print(f"| {name} | {len(s):,} | {st['scored']:,} | {st['flagged']:,} | {st['flagged_train']:,} | "
                   f"{st['flagged_test']:,} | {st['events']:,} | {st['longest_event']:,} |")
+    elif a.cmd == "keep-runs":
+        from .judge_report import read_verdicts
+        from .keep_runs import report as kr_report, runs as kr_runs
+        print(kr_report(a.run_id, kr_runs(read_verdicts(a.warehouse, a.run_id))))
+    elif a.cmd == "version-timeline":
+        from .version_timeline import run as vt_run
+        vt_run(a.run_id, a.warehouse, runs_dir() / "phase3" / a.run_id)
+    elif a.cmd == "final-auc":
+        from .final_auc import run as fa_run
+        out = runs_dir() / "phase3" / a.run_id
+        series = [datasets.load_series(n) for n in datasets.resolve_set(a.set)]
+        fa_run(a.run_id, series, a.final_models or out / "final_models.json", a.baseline or runs_dir() / "baseline",
+               out, a.device, a.all_versions)
     elif a.cmd == "check-dashboard":
         import time as _time
         from .dashboard_check import check, failed, report as dash_report

@@ -11,6 +11,16 @@ phase until the current one's criteria pass.
 
 ## Updates since the plan was written (2026-10-25)
 
+- **Phase 3 done (2026-11-21).** Results: `docs/phase3-results.md`. Changes from §7: batching uses the
+  §7.1 fallback (the window reading), since the strict reading cannot form a batch; N = 1024, not 512
+  (D-26); 80/20 split by target position (D-27); `TimesFMFinetuner` as is (Adam, MSE + quantile loss,
+  D-28); full fine-tune on the CPU, not the GPU (D-29); local model files, no object store (D-30). New:
+  the ts.raw watermark generator never goes idle after end of stream (D-31); judge concurrency 32 (D-32).
+  Fine-tuning lowers WSD_94's hold-out AUC (0.544 → 0.470): logged, not tuned; candidates for Phase 5
+  are in the results. Phase 4 needs: per-run worker and model server (they already filter by run id),
+  about 20 minutes and about $0.85 of judge calls per series like WSD_94, and the metaspace and
+  throughput items from Phases 1–2.
+
 - **Phase 2 done (2026-11-20).** Results: `docs/phase2-results.md`; hand check:
   `docs/judge-spotcheck.md`. Changes from §6: judge model Claude Haiku 5.5 with structured outputs and
   no temperature (D-07); the 25 before-points come from the scoring window, so they are always complete

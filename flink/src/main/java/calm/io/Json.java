@@ -1,7 +1,9 @@
 package calm.io;
 
+import calm.model.FinetuneBatch;
 import calm.model.ForecastedWindow;
 import calm.model.JudgeRequest;
+import calm.model.ModelVersion;
 import calm.model.RawPoint;
 import calm.model.ScoredPoint;
 import calm.model.Verdict;
@@ -164,5 +166,50 @@ public final class Json {
         n.put("model_version", v.modelVersion);
         n.put("error", v.error);
         return n.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** finetune.batches record (plan §2). */
+    public static byte[] finetuneBatch(FinetuneBatch b) {
+        ObjectNode n = MAPPER.createObjectNode();
+        n.put("run_id", b.runId);
+        n.put("series_id", b.seriesId);
+        n.put("batch_id", b.batchId);
+        n.put("mode", b.mode);
+        n.put("start_ts", b.startTs);
+        n.put("end_ts", b.endTs);
+        n.put("interval", b.interval);
+        ArrayNode vals = n.putArray("values");
+        for (double v : b.values) {
+            vals.add(v);
+        }
+        n.put("flagged", b.flagged);
+        n.put("keep", b.keep);
+        n.put("replaced", b.replaced);
+        n.put("base_model_version", b.modelVersion);
+        return n.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** model.versions record -> ModelVersion; null if unusable. */
+    public static ModelVersion parseModelVersion(byte[] bytes) {
+        if (bytes == null) {
+            return null;
+        }
+        try {
+            JsonNode n = MAPPER.readTree(bytes);
+            if (!n.hasNonNull("series_id") || !n.hasNonNull("model_version")) {
+                return null;
+            }
+            ModelVersion v = new ModelVersion();
+            v.runId = n.path("run_id").asText("");
+            v.seriesId = n.get("series_id").asText();
+            v.modelVersion = n.get("model_version").asText();
+            v.parentVersion = n.path("parent_version").asText("");
+            v.batchId = n.path("batch_id").asText("");
+            v.uri = n.path("uri").asText("");
+            v.createdAtMs = n.path("created_at_ms").asLong(0);
+            return v;
+        } catch (Exception e) {
+            return null;
+        }
     }
 }

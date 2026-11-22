@@ -15,6 +15,8 @@ public class Window {
     public double[] actual;
     /** Points that were missing and gap-filled (context + actual). */
     public int filled;
+    /** Latest model version Flink has seen on model.versions for this series (Phase 3), or null. */
+    public String modelHint;
 
     public Window() {}
 
