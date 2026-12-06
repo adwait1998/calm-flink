@@ -25,7 +25,14 @@ param(
     [switch]$Finetune,               # Phase 3 (implies -Judge and -Portion train)
     [int]$BatchSize = 1024,          # N (D-26)
     [string]$WorkerDevice = "cpu",   # D-29
-    [int]$KillWorkerAt = 0           # seconds after the replay starts: kill the worker at its next training
+    [int]$KillWorkerAt = 0,          # seconds after the replay starts: kill the worker at its next training
+    [string]$PhaseDir = "",          # output folder under runs\ (default phase3 with -Finetune, else phase2)
+    [int]$KeepModelFiles = 0,        # worker keeps only the newest N model files per series (0 = all)
+    [int]$WaitTimeout = 5400,        # seconds to wait for the last fine-tunes after the stream
+    [int]$JudgeTimeout = 3600,       # seconds to wait for every verdict after the stream
+    [switch]$FinetuneAfterStream,    # Phase 4 (D-33): start the worker once every verdict is in, with
+                                     # the model server stopped, so the two never compete for memory
+    [int]$ExpectScored = 0           # points the whole stream scores; the judge report waits for all of them
 )
 $ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -39,7 +46,7 @@ Set-Content -Path $log -Value "" -Encoding UTF8
 Set-Content -Path $status -Value "RUNNING $(Get-Date -Format s)" -Encoding UTF8
 if ($Finetune) { $Judge = [switch]$true; if ($Portion -eq "all") { $Portion = "train" } }
 if (-not $RunId) { $RunId = $(if ($Finetune) { "p3-" } elseif ($Judge) { "p2-" } else { "p1-" }) + (Get-Date -Format "yyyyMMdd-HHmmss") }
-$phaseDir = if ($Finetune) { "phase3" } else { "phase2" }
+$phaseDir = if ($PhaseDir) { $PhaseDir } elseif ($Finetune) { "phase3" } else { "phase2" }
 
 function Log([string]$msg) {
     $line = "[$(Get-Date -Format HH:mm:ss)] $msg"
@@ -113,15 +120,17 @@ $jar = Join-Path $repo "flink\target\calm-job.jar"
 $hashFile = Join-Path $repo "flink\target\source.sha256"
 $srcHash = Get-FlinkSourceHash $repo
 $stale = -not (Test-Path $jar) -or -not (Test-Path $hashFile) -or ((Get-Content $hashFile -Raw).Trim() -ne $srcHash)
-if ($stale -and -not $SkipBuild) {
+# -SkipBuild skips the image builds, never a stale jar: a fix to the job must reach the next run
+# (Phase 4 passes -SkipBuild to every run after its first). Tests are skipped then, so run them
+# before changing the job mid-benchmark.
+if ($stale) {
     New-Item -ItemType Directory -Force -Path (Join-Path $repo ".m2") | Out-Null
-    $goal = if ($SkipTests) { @("-B", "-ntp", "-DskipTests", "package") } else { @("-B", "-ntp", "verify") }
+    $goal = if ($SkipTests -or $SkipBuild) { @("-B", "-ntp", "-DskipTests", "package") } else { @("-B", "-ntp", "verify") }
+    if ($SkipBuild) { Log "flink sources changed since the jar was built: rebuilding it (tests skipped)" }
     $rc = Run "docker" (@("run", "--rm", "-v", "${repo}\flink:/src", "-v", "${repo}\.m2:/root/.m2",
                           "-w", "/src", "maven:3.9-eclipse-temurin-17", "mvn") + $goal)
     if ($rc -ne 0 -or -not (Test-Path $jar)) { Fail "flink-build" }
     Set-Content -Path $hashFile -Value $srcHash -Encoding ASCII
-} elseif ($stale) {
-    Log "WARNING: flink sources changed since the jar was built, but -SkipBuild was given"
 }
 Log ("jar: " + (Get-Item $jar).Length + " bytes")
 
@@ -200,7 +209,9 @@ if ($Judge) {
         if (-not $hasKey) { Log "no ANTHROPIC_API_KEY in .env (copy .env.example to .env and add it)"; Fail "no-api-key" }
     }
     Log "judge LLM: $llm"
-    $rc = Run "docker" @("compose", "--profile", "judge", "up", "-d", "--build", "judge")
+    # Rebuilt unless -SkipBuild: a rebuild re-resolves the base image, so later runs reuse the image.
+    $up = if ($SkipBuild) { @("compose", "--profile", "judge", "up", "-d", "judge") } else { @("compose", "--profile", "judge", "up", "-d", "--build", "judge") }
+    $rc = Run "docker" $up
     if ($rc -ne 0) { Fail "judge-up" }
     if (-not (Wait-Until "judge" { Http-Ok "http://localhost:8001/health" } 180)) {
         Run "docker" @("compose", "logs", "--no-color", "--tail", "40", "judge") | Out-Null
@@ -220,7 +231,7 @@ function Start-Worker([string]$tag) {
     Remove-Item $statusFile -ErrorAction SilentlyContinue
     $wOut = Join-Path $logDir "finetune-worker$tag.log"; $wErr = Join-Path $logDir "finetune-worker$tag.err.log"
     $wArgs = @("-m", "calm_finetune", "worker", "--bootstrap", "localhost:19092", "--device", $WorkerDevice,
-               "--metrics-port", "8002", "--status", $statusFile, "--run-id", $RunId)
+               "--metrics-port", "8002", "--status", $statusFile, "--run-id", $RunId, "--keep-files", "$KeepModelFiles")
     Log ("> (background) " + $py + " " + ($wArgs -join " ") + "  (log: $wErr)")
     $script:workerProc = Start-Process -FilePath $py -ArgumentList $wArgs -PassThru -NoNewWindow `
         -RedirectStandardOutput $wOut -RedirectStandardError $wErr
@@ -228,6 +239,10 @@ function Start-Worker([string]$tag) {
         Get-Content $wErr -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Log "  $_" }
         Fail "finetune-worker"
     }
+    # Self-check of the liveness test the wait step uses: it must see this worker as alive.
+    & $py -c "import sys; from calm_finetune.wait import pid_alive; sys.exit(0 if pid_alive($($script:workerProc.Id)) else 1)" 2>$null
+    $script:pidCheck = ($LASTEXITCODE -eq 0)
+    if (-not $script:pidCheck) { Log "warning: the worker liveness check failed; a dead worker is only noticed at the timeout" }
 }
 function Worker-State {
     try { (Get-Content $statusFile -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { $null }
@@ -236,8 +251,8 @@ if ($Finetune) {
     Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match "calm_finetune worker" } |
         ForEach-Object { Log "stopping worker left running (pid $($_.ProcessId))"; Stop-Process -Id $_.ProcessId -Force }
-    Start-Worker ""
-    Log "fine-tune worker: $((Worker-State).state)"
+    if ($FinetuneAfterStream) { Log "fine-tune worker: starts after the stream (-FinetuneAfterStream)" }
+    else { Start-Worker ""; Log "fine-tune worker: $((Worker-State).state)" }
 }
 
 # --- 7. Submit the job (cancel leftovers from earlier runs first: this is a dev cluster)
@@ -324,7 +339,12 @@ if ($KillWorkerAt -gt 0) {
     $rc = Run $py $replayArgs
     if ($rc -ne 0) { Fail "replay" }
 }
-if (-not $NoIceberg) { Run "docker" @("compose", "--profile", "tools", "build", "scorer") | Out-Null }
+if (-not $NoIceberg) {
+    # Built only when missing: calm_bench is mounted, not baked in, and a rebuild would re-resolve
+    # the base image and the unpinned packages.
+    docker image inspect calm-scorer:local *> $null
+    if ($LASTEXITCODE -ne 0) { Run "docker" @("compose", "--profile", "tools", "build", "scorer") | Out-Null }
+}
 $scoreRc = 0
 if ($Portion -eq "all") {
     $scoreArgs = @("-m", "calm_bench", "pipeline-auc", "--set", $Set, "--run-id", $RunId)
@@ -347,9 +367,15 @@ if ($Judge) {
         Log "judge report skipped: it reads calm.verdicts (drop -NoIceberg)"
     } else {
         # Waits until every flagged point of the run has its verdict committed to calm.verdicts.
-        $jrRc = Run "docker" @("compose", "run", "--rm", "scorer", "judge-report", "--run-id", $RunId, "--phase", $phaseDir)
-        Log "judge report exit code: $jrRc (0 = exactly one verdict per flagged point)"
+        $jrRc = Run "docker" @("compose", "run", "--rm", "scorer", "judge-report", "--run-id", $RunId, "--phase", $phaseDir,
+                               "--timeout", "$JudgeTimeout", "--expect-scored", "$ExpectScored")
+        Log "judge report exit code: $jrRc (0 = exactly one verdict per flagged point, 8 = stream incomplete)"
         if ($scoreRc -eq 0 -and $jrRc -ne 0) { $scoreRc = 20 + $jrRc }
+        if ($Finetune -and "$jrRc" -eq "8") {
+            # Fewer points scored than the stream holds: the run cannot count, so fail now instead of
+            # fine-tuning on part of the stream for up to an hour (the loop retries the series).
+            Fail "stream-incomplete"
+        }
     }
 }
 if ($DumpMetrics) {
@@ -364,12 +390,44 @@ if ($DumpMetrics) {
 
 # --- 8b. Phase 3: wait for the last fine-tunes and swaps, record the final models
 if ($Finetune) {
-    $outDir = Join-Path $repo "runs\phase3\$RunId"
-    $rc = Run $py @("-m", "calm_finetune", "wait", "--run-id", $RunId, "--status", $statusFile, "--timeout", "5400",
-                    "--out", (Join-Path $outDir "final_models.json"))
-    Log "wait exit code: $rc (0 = every batch trained and every final version serving)"
+    $outDir = Join-Path $repo "runs\$phaseDir\$RunId"
+    $msArg = @()
+    if ($FinetuneAfterStream) {
+        # Every verdict is in, so every batch is in finetune.batches (at-least-once sink) and nothing
+        # is left to forecast: free the model server's memory before the worker starts.
+        if ($script:modelProc) {
+            Stop-Process -Id $script:modelProc.Id -Force -ErrorAction SilentlyContinue
+            Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -match "calm_model_server" } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            $script:modelProc = $null
+            Log "model server stopped before fine-tuning"
+        }
+        Start-Worker ""
+        Log "fine-tune worker: $((Worker-State).state)"
+        $msArg = @("--model-server", "none") # no model server to ask which version it serves
+    }
+    # A worker that dies (2026-12-04: out of virtual memory mid-training) is restarted twice at most;
+    # it retrains the interrupted batch once (crash safety, D-30).
+    $restarts = 0
+    while ($true) {
+        $waitArgs = @("-m", "calm_finetune", "wait", "--run-id", $RunId, "--status", $statusFile, "--timeout", "$WaitTimeout",
+                      "--out", (Join-Path $outDir "final_models.json")) + $msArg
+        if ($script:pidCheck) { $waitArgs += @("--worker-pid", "$($script:workerProc.Id)") }
+        $rc = Run $py $waitArgs
+        if ($rc -ne 4 -or $restarts -ge 2) { break }
+        $restarts++
+        Log "fine-tune worker died: restart $restarts of 2"
+        Get-Content (Join-Path $logDir "finetune-worker$(if ($restarts -gt 1) { "-r$($restarts - 1)" }).err.log") -Tail 5 -ErrorAction SilentlyContinue |
+            ForEach-Object { Log "  worker log: $_" }
+        Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match "calm_finetune worker" } |
+            ForEach-Object { Log "stopping worker left running (pid $($_.ProcessId))"; Stop-Process -Id $_.ProcessId -Force }
+        Start-Worker "-r$restarts"
+    }
+    Log "wait exit code: $rc (0 = every batch trained and every final version serving; 4 = worker gone; 5 = batches lost)"
     if ($scoreRc -eq 0 -and $rc -ne 0) { $scoreRc = 30 + $rc }
-    $rc = Run "docker" @("compose", "run", "--rm", "scorer", "version-timeline", "--run-id", $RunId)
+    $rc = Run "docker" @("compose", "run", "--rm", "scorer", "version-timeline", "--run-id", $RunId, "--phase", $phaseDir)
     if ($script:killedBatch) {
         $fm = Get-Content (Join-Path $outDir "final_models.json") -Raw | ConvertFrom-Json
         $att = @($fm.attempts.$($script:killedBatch))
@@ -403,7 +461,7 @@ if ($script:modelProc -and -not $KeepModelServer) { Stop-Process -Id $script:mod
 if ($Finetune) {
     # The final model on the hold-out (D-10), with the GPU to itself now
     Start-Sleep -Seconds 3
-    $rc = Run $py @("-m", "calm_bench", "final-auc", "--run-id", $RunId, "--set", $Set)
+    $rc = Run $py @("-m", "calm_bench", "final-auc", "--run-id", $RunId, "--set", $Set, "--phase", $phaseDir)
     Log "final-auc exit code: $rc"
     if ($scoreRc -eq 0 -and $rc -ne 0) { $scoreRc = 50 + $rc }
 }

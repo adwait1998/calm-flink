@@ -24,34 +24,44 @@ def read_verdicts(warehouse: str, run_id: str) -> list[dict]:
     return ice.read_run(table, run_id, columns=VERDICT_COLUMNS)
 
 
-def flagged_points(warehouse: str, run_id: str) -> dict[str, set[int]]:
+def scored_and_flagged(warehouse: str, run_id: str) -> tuple[int, dict[str, set[int]]]:
+    """Points the run has scored so far, and its flagged points per series."""
     rows = ice.read_run(ice.table_dir(warehouse), run_id, columns=("series_id", "ts", "score"))
     out: dict[str, set[int]] = {}
     for r in rows:
         if r["score"] > 0:
             out.setdefault(r["series_id"], set()).add(int(r["ts"]))
-    return out
+    return len({(r["series_id"], int(r["ts"])) for r in rows}), out
+
+
+def flagged_points(warehouse: str, run_id: str) -> dict[str, set[int]]:
+    return scored_and_flagged(warehouse, run_id)[1]
 
 
 def wait_for_verdicts(warehouse: str, run_id: str, timeout_s: float = 3600, poll_s: float = 15,
-                      idle_s: float = 600) -> tuple[list[dict], dict[str, set[int]]]:
-    """Poll until every flagged point has a verdict, nothing new arrives for idle_s, or timeout."""
+                      idle_s: float = 600, expect_scored: int = 0) -> tuple[list[dict], dict[str, set[int]]]:
+    """Poll until every flagged point has a verdict, nothing new arrives for idle_s, or timeout.
+    expect_scored > 0: also wait until the run has scored that many points. At full replay speed
+    the judge catches up between two Iceberg commits while the stream is still running, so "every
+    flagged point judged" alone ended the wait early on long series (2026-12-05)."""
     t0 = last_change = time.monotonic()
-    seen = -1
+    seen = None
     while True:
-        flagged = flagged_points(warehouse, run_id)
+        scored, flagged = scored_and_flagged(warehouse, run_id)
         verdicts = read_verdicts(warehouse, run_id)
         want = sum(len(v) for v in flagged.values())
         have = len({(v["series_id"], v["ts"]) for v in verdicts})
         now = time.monotonic()
-        if have != seen:
-            seen, last_change = have, now
+        if (have, scored) != seen:
+            seen, last_change = (have, scored), now
+        streamed = scored >= expect_scored
         # Rows become visible only when a checkpoint commits, so before the first commit there is
         # nothing to wait on but the overall timeout.
-        if (want and have >= want) or now - t0 > timeout_s or (want and now - last_change > idle_s):
+        if (want and have >= want and streamed) or now - t0 > timeout_s or (want and now - last_change > idle_s):
             return verdicts, flagged
-        print(f"  calm.verdicts: {have:,} / {want:,} flagged points judged for {run_id} "
-              f"({int(now - t0)} s)", flush=True)
+        print(f"  calm.verdicts: {have:,} / {want:,} flagged points judged for {run_id}"
+              + (f"; {scored:,} / {expect_scored:,} points scored" if expect_scored else "")
+              + f" ({int(now - t0)} s)", flush=True)
         time.sleep(poll_s)
 
 
@@ -127,11 +137,22 @@ def report(run_id: str, s: dict, acct: dict | None) -> str:
     return "\n".join(L) + "\n"
 
 
-def run_report(run_id: str, warehouse: str, judge_url: str, out_dir: Path, timeout_s: float = 3600) -> dict:
-    verdicts, flagged = wait_for_verdicts(warehouse, run_id, timeout_s=timeout_s)
+def stream_incomplete(s: dict) -> bool:
+    """The run scored fewer points than its whole stream holds: it cannot count."""
+    return bool(s.get("expect_scored")) and s.get("scored", 0) < s["expect_scored"]
+
+
+def run_report(run_id: str, warehouse: str, judge_url: str, out_dir: Path, timeout_s: float = 3600,
+               expect_scored: int = 0) -> dict:
+    verdicts, flagged = wait_for_verdicts(warehouse, run_id, timeout_s=timeout_s, expect_scored=expect_scored)
     s = summarise(verdicts, flagged)
+    s["scored"] = scored_and_flagged(warehouse, run_id)[0]
+    s["expect_scored"] = expect_scored
     acct = judge_accounting(judge_url, run_id)
     text = report(run_id, s, acct)
+    if expect_scored:
+        text += (f"\nPoints scored: {s['scored']:,} of {expect_scored:,}"
+                 + (" (STREAM INCOMPLETE: the run cannot count)" if stream_incomplete(s) else "") + "\n")
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "judge-report.md").write_text(text, encoding="utf-8")
     (out_dir / "judge-summary.json").write_text(json.dumps({"summary": s, "judge": acct}, indent=1), encoding="utf-8")

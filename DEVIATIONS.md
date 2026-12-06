@@ -399,6 +399,21 @@ references are to that version.
   out-of-orderness as before (D-08) and idleness for partitions without data (D-21), but a
   partition that has seen this run's end-of-stream record never goes idle again. Another run's
   records count neither as data nor as activity.
+- **Found again (Phase 4, 2026-12-06):** at full replay speed that rule released the end-of-stream
+  watermark too early. The replay writes the end-of-stream record to every partition right after
+  the data, so the partitions without data reach the end at once, while the judge back-pressures the
+  partition holding the series. When that partition read nothing for longer than the idle timeout
+  (10 s) it went idle, the watermark jumped to the end of the stream, the ordered buffer flushed what
+  it had and cleared its state, and the rest of the stream piled up behind a timer that could never
+  fire (the watermark was already at its maximum, so it never advanced again). Run
+  `p4-20261206-073418` stopped at 72,254 of 103,229 points, with every watermark at the end and the
+  ordered buffer holding the rest; the first attempts of 101-freeway-traffic (36,152 of 40,192
+  points) and 64-40 (19,745 of 37,200) stopped the same way and passed on retry, when cached
+  verdicts made the judge fast enough.
+- **Chosen since:** only a partition that has seen none of this run's data can go idle; a partition
+  with data stays active until its end-of-stream record, however long it is back-pressured. The
+  watermark then waits for the slowest partition with data, as event time requires.
+  `StreamWatermarksTest.aPartitionWithThisRunsDataStaysActiveWhileQuiet` fails on the old rule.
 
 ## D-32 — Judge concurrency 32 (Phase 3)
 - **Was:** 8 calls at a time (D-24). With fine-tuned models flagging up to 60% of points, the judge
@@ -407,3 +422,44 @@ references are to that version.
   account's per-minute limits (D-24), far above what 32 calls in flight reach (about 600 a minute).
   Operational only: verdicts do not depend on it.
 
+## D-33 — The benchmark run: one series per run, full replay speed (Phase 4)
+- **Plan:** `run_benchmark.py --all --speed 0` (§8.1): datasets one after another, a `result.json`
+  per run, resume, and a judge budget checked before starting (§8.2).
+- **Chosen:** `scripts\phase4.ps1` runs the Phase 3 script once per series of the 33 (D-15), each
+  with its own run id, Flink job, model server and fine-tune worker, smallest series first (by the
+  budget's batch bound) so a problem shows on a cheap series and a stop at the cap drops big ones.
+  `calm_bench phase4-next | phase4-result | phase4-status | phase4-report` keep the books: the next
+  series (resume skips series with an ok `result.json`; a series that fails twice in one launch is
+  left for a look by hand), each run's result, the progress table and `RESULTS.md`. Each run keeps
+  its own $5 judge cap (D-24); the loop also stops before a series whose estimated judge cost (the
+  budget pass, §8.2) would take all Phase 4 runs together, failed ones included, past $25.
+- **Full replay speed**, as planned, and **fine-tuning after the stream** (from 2026-12-05). The
+  stream runs with the static model; once every verdict is in, the model server is stopped and the
+  worker trains the series' batches in order, each version from the previous one. The first launch
+  ran the closed loop (worker and model server beside the stream) and the laptop ran out of memory:
+  16 GB of RAM does not hold Docker's VM, the model server and a CPU fine-tune at once. The worker
+  died repeatedly, and once the broker lost its topics. At full speed the loop was nearly open
+  anyway: the stream is bound by the judge (about 600 verdicts a minute, D-32) and ends before the
+  first fine-tune on most series; the static model scored 100% of the stream in all three series
+  that finished before the change. What changes: on the biggest series fine-tuned versions no longer
+  score the later part of the stream, so later flags, verdicts and the forecasts that replace REMOVE
+  points all come from the static model. Batches then depend only on the static model and the judge,
+  not on how fast the CPU trains, so runs are reproducible. The in-stream hot swap is shown in
+  Phase 3 (D-30). The hold-out score (D-10) uses the final model, trained on every batch in order.
+- **Model files:** the worker keeps only each series' newest file (`--keep-files 1`); after a run
+  every file but the final model is deleted, and a stopped run's files go when the loop restarts.
+  Earlier versions can no longer be rescored (`final-auc --all-versions` needs their files); their
+  training metrics stay in the worker's registry and in `final_models.json`.
+- **A worker that dies is restarted** (twice at most per run) and retrains the interrupted batch
+  once (D-30); the wait step notices at once instead of at its timeout. A run whose broker lost
+  batches the worker had already trained is never counted complete (it once reported "0 of 0
+  batches trained"). The judge report waits until the run has scored every point of the stream,
+  not only until every flagged point so far has a verdict: at full speed the judge caught up
+  between two Iceberg commits while long streams were still running, the model server was then
+  stopped, and 11 long series kept only 24-84% of their stream. Those runs were set aside
+  (`result.truncated.json`) and rerun; a result now counts only with the whole stream scored. A
+  second cause of short streams was in the watermarks (D-31, 2026-12-06): three attempts stalled
+  for good part-way through. A stream that stops short now fails its run as soon as the judge report
+  sees it (exit code 8), before fine-tuning, and a changed Flink job is rebuilt even under
+  `-SkipBuild`, so a fix reaches the next run of the loop. The page file is a fixed 16 GB on C: (it
+  cannot go on E:, see CLAUDE.md) and Docker's Linux VM is capped, with its swap file on E:.

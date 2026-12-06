@@ -46,3 +46,12 @@ def test_band_stats_and_version_rows():
     rows = [{"dataset": "s", "model_version": "base", "seq": 0, "batch_end_ts": None, "auc": 0.5,
              "delta_vs_base": 0.0, **st}]
     assert "| s | base |  | 0.5000 | +0.0000 | 10.0% | 0.0% | 0.600 |" in versions_report("r", rows)
+
+
+def test_budget_batch_estimate_and_runs():
+    import numpy as np
+    from calm_bench.budget import estimate_batches, longest_run
+    # first scored ts 128, N = 1024: earliest possible batch end is 1151
+    assert estimate_batches(np.array([500, 1150]), 128) == 0
+    assert estimate_batches(np.array([1151, 1200, 2174, 2175]), 128) == 2      # 1151, then 2175 (> 1151 + 1023)
+    assert longest_run(np.array([5, 6, 7, 10, 11])) == 3 and longest_run(np.array([], dtype=int)) == 0

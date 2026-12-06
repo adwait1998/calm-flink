@@ -29,7 +29,7 @@ def _safe(s: str) -> str:
 class Worker:
     def __init__(self, registry: Registry, models_dir: str | Path, trainer: Callable, cfg=None,
                  publish: Callable[[dict], None] | None = None, base_checkpoint: str | None = None,
-                 metrics=None) -> None:
+                 metrics=None, keep_files: int = 0) -> None:
         self.registry = registry
         self.models_dir = Path(models_dir)
         self.trainer = trainer            # trainer(values, out_path, parent_checkpoint, cfg) -> metrics dict
@@ -37,6 +37,7 @@ class Worker:
         self.publish = publish or (lambda rec: None)
         self.base_checkpoint = base_checkpoint
         self.metrics = metrics
+        self.keep_files = keep_files      # newest model files to keep per run and series; 0 = all
         self.trained = 0
         self.skipped = 0
 
@@ -50,6 +51,25 @@ class Worker:
             if str(f.resolve()) not in keep:
                 f.unlink(missing_ok=True)
                 gone.append(f)
+        return gone
+
+    def prune(self, run_id: str, series_id: str) -> list[str]:
+        """Delete the files of all but the newest `keep_files` versions of this run and series. The
+        newest is the parent of the next fine-tune and the final model; older ones are needed by
+        nothing (their metrics stay in the registry). Best effort: a file the model server is still
+        reading cannot be deleted on Windows, so it is tried again after the next version."""
+        if self.keep_files <= 0:
+            return []
+        vs = [v for v in self.registry.versions(run_id) if v["series_id"] == series_id]
+        gone = []
+        for v in vs[:-self.keep_files]:
+            f = Path(v["uri"])
+            try:
+                if f.exists():
+                    f.unlink()
+                    gone.append(str(f))
+            except OSError:
+                pass
         return gone
 
     def republish_pending(self) -> int:
@@ -101,6 +121,7 @@ class Worker:
         self.registry.finish_attempt(attempt, "ok")
         self._publish(rec)
         self.trained += 1
+        self.prune(run, series)
         if self.metrics:
             self.metrics.cycle(rec)
         return {**rec, "status": "trained"}

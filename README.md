@@ -21,7 +21,7 @@ implementation, with every place the paper is underspecified logged in
 | 1 | Streaming skeleton (Kafka, Flink ordered buffer, gap-fill, async inference, Iceberg) | **done**: reproduces Phase 0 exactly, survives late data and a TaskManager kill with exactly-once Iceberg output ([results](docs/phase1-results.md)) |
 | 2 | LLM judge with delayed judgment, cache and budget cap | **done**: one verdict per flagged point in Iceberg, 100% cache hits on a replay, $0.26 in total; hand check 13/20 ([results](docs/phase2-results.md), [spot check](docs/judge-spotcheck.md)) |
 | 3 | Closed loop: batching, fine-tune worker, in-flight model swap | **done**: 13 fine-tune cycles and 12 hot swaps in one run, crash-safe worker; but fine-tuning *lowers* WSD_94's hold-out AUC (0.544 → 0.470) where the paper gains ([results](docs/phase3-results.md)) |
-| 4 | Full benchmark run | not started |
+| 4 | Full benchmark run | **done**: all 33 series; fine-tuning raises hold-out AUC on 23 of 33 (mean 0.550 → 0.603, C1 supported); same direction as the paper's Table 2 on 12 of 20 (partly); $20.83 of judge calls ([results](docs/phase4-results.md), [RESULTS.md](RESULTS.md)) |
 | 5 | Sensitivity sweeps + one extension | not started |
 | 6 | Failure experiments + write-up | not started |
 
@@ -70,6 +70,19 @@ operators (D-31).
 
 ![Grafana: the Phase 3 run, model version serving steps from 0 to 13](docs/img/phase3-dashboard.png)
 
+**Phase 4 result.** All 33 series ran through the pipeline, one at a time at full replay speed: 1,009,312
+streamed points, 94,961 verdicts, 623 fine-tune cycles on the CPU and $20.83 of judge calls. Fine-tuning on
+the KEEP-driven batches raises hold-out AUC on 23 of 33 series (mean 0.550 → 0.603; sign test p = 0.02), so
+the paper's headline claim (C1) holds here. The per-series directions match the paper's Table 2 on only 12
+of 20: we reproduce 9 of its 10 gains but only 3 of its 10 losses. On this 16 GB laptop the closed loop ran
+out of memory, so each series' batches are trained after its stream (D-33). WSD_94 still loses AUC that way
+(0.544 → 0.512), but half as much as with the loop closed in Phase 3. Two pipeline bugs surfaced at full
+speed and are fixed: the judge report could finish before the stream did, and under back-pressure an
+idleness rule let the watermark jump to the end of the stream and strand the rest of it (D-31). Every number
+is in [RESULTS.md](RESULTS.md).
+
+![Hold-out ROC AUC across 33 series, before and after fine-tuning](docs/fig5_ours.png)
+
 ## Quickstart (Windows, NVIDIA GPU)
 
 Everything runs from double-clickable launchers in `scripts\` that log to `runs\logs\`.
@@ -90,6 +103,8 @@ under `E:\DevCache` (`scripts\env.ps1`).
 | `judge-spotcheck.cmd`, `judge-report.cmd`, `judge-spend.cmd` | plots of 20 sampled verdicts; re-read the verdicts from Iceberg; the judge's spend per run | `judge-*.log` |
 | `phase3.cmd` | Phase 3: WSD_94's first 80% at 15 points/s with the judge, batching, the fine-tune worker (killed once mid-training) and hot swaps; then the final model on the hold-out | `phase3-run-latest.log` |
 | `version-auc.cmd`, `check-dashboard-phase3.cmd`, `finetune-probe.cmd` | hold-out AUC of every model version; Grafana check and screenshot; one fine-tune cycle on CPU and GPU | `version-auc.log`, `check-dashboard-latest.log`, `finetune-probe.log` |
+| `phase4.cmd` | Phase 4: the benchmark. All 33 series one after another, smallest first, each as a Phase 3 run at full replay speed; stops at $25 of judge spend; run it again to resume | `phase4-latest.log`, `runs/phase4/progress.md` |
+| `phase4-dryrun.cmd`, `phase4-report.cmd`, `phase4-budget.cmd` | the loop on the two smallest series; `RESULTS.md` and its figures from the finished series; the pre-run cost estimate | `phase4-latest.log`, `phase4-report.log`, `phase4-budget.log` |
 | `disk-check.cmd`, `pause-all.cmd`, `diag.cmd`, `flink-watermarks.cmd` | C: and E: free space and page file; stop everything; job, checkpoint and judge state; every operator's watermark | `disk-check.log`, `pause-all.log`, `diag.log`, `flink-watermarks.log` |
 | `stack-down.cmd` | stop the Docker stack | |
 

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -91,3 +92,99 @@ def test_crash_after_recording_republishes_instead_of_retraining(tmp_path):
     assert w2.republish_pending() == 1 and published[0]["model_version"] == "v1"
     assert w2.handle(batch(100))["status"] == "already_trained"
     assert len(t.calls) == 1 and w2.registry.unpublished() == []
+
+
+def test_keep_files_prunes_all_but_the_newest(tmp_path):
+    published = []
+    w = Worker(Registry(tmp_path / "reg.sqlite"), tmp_path / "models", FakeTrainer(),
+               publish=published.append, keep_files=1)
+    r1 = w.handle(batch(100))
+    r2 = w.handle(batch(200))
+    other = w.handle(batch(100, series="x"))
+    r3 = w.handle(batch(300))
+    assert not Path(r1["uri"]).exists() and not Path(r2["uri"]).exists()
+    assert Path(r3["uri"]).exists() and Path(other["uri"]).exists()      # other series untouched
+    assert [v["model_version"] for v in w.registry.versions("r1") if v["series_id"] == "s"] == ["v1", "v2", "v3"]
+    assert w.cleanup_orphans() == []                                      # nothing left to clean
+
+
+def test_keep_files_zero_keeps_everything(tmp_path):
+    w = Worker(Registry(tmp_path / "reg.sqlite"), tmp_path / "models", FakeTrainer(), publish=lambda r: None)
+    a, b = w.handle(batch(100)), w.handle(batch(200))
+    assert Path(a["uri"]).exists() and Path(b["uri"]).exists()
+
+
+def test_wait_returns_4_when_the_worker_is_gone(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from calm_finetune import wait as wait_mod
+
+    class FakeMsg:
+        def __init__(self, v):
+            self.v = v
+
+        def error(self):
+            return None
+
+        def value(self):
+            return self.v
+
+    msgs = [FakeMsg(json.dumps({"run_id": "r1", "batch_id": "r1/s/100", "series_id": "s"}).encode())]
+
+    class FakeConsumer:
+        def __init__(self, conf):
+            pass
+
+        def subscribe(self, topics):
+            pass
+
+        def poll(self, t):
+            return msgs.pop() if msgs else None
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "confluent_kafka", types.SimpleNamespace(Consumer=FakeConsumer))
+    status = tmp_path / "status.json"
+    status.write_text(json.dumps({"state": "training"}))
+    rc = wait_mod.wait("r1", "x", Registry(tmp_path / "reg.sqlite"), status, None, tmp_path / "out.json",
+                       quiet_s=0, timeout_s=30, poll_s=0.2, log=lambda m: None, worker_pid=123, alive=lambda pid: False)
+    assert rc == 4 and json.loads((tmp_path / "out.json").read_text())["complete"] is False
+
+
+def test_pid_alive_for_this_process():
+    import os
+
+    from calm_finetune.wait import pid_alive
+    assert pid_alive(os.getpid())
+
+
+def test_wait_returns_5_when_the_topic_lost_trained_batches(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from calm_finetune import wait as wait_mod
+
+    class FakeConsumer:            # the topic is empty: the broker lost its data
+        def __init__(self, conf):
+            pass
+
+        def subscribe(self, topics):
+            pass
+
+        def poll(self, t):
+            return None
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "confluent_kafka", types.SimpleNamespace(Consumer=FakeConsumer))
+    reg = Registry(tmp_path / "reg.sqlite")
+    w = Worker(reg, tmp_path / "models", FakeTrainer(), publish=lambda r: None)
+    w.handle(batch(100))            # a version exists for r1/s/100, but the topic no longer has the batch
+    status = tmp_path / "status.json"
+    status.write_text(json.dumps({"state": "idle"}))
+    rc = wait_mod.wait("r1", "x", reg, status, None, tmp_path / "out.json", quiet_s=0, timeout_s=30,
+                       poll_s=0.2, log=lambda m: None)
+    assert rc == 5 and json.loads((tmp_path / "out.json").read_text())["complete"] is False

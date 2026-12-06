@@ -11,7 +11,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** D-31: idle while quiet, but never idle again after this run's end of stream. */
+/** D-31: only a partition without this run's data goes idle, and none after this run's end of stream. */
 class StreamWatermarksTest {
     static final long[] NOW = {0};
 
@@ -45,20 +45,35 @@ class StreamWatermarksTest {
     }
 
     @Test
-    void quietPartitionGoesIdleAndComesBackWithTheNextPoint() {
+    void aPartitionWithoutThisRunsDataGoesIdleOnceAndWakesWithItsFirstPoint() {
+        NOW[0] = 0;
+        StreamWatermarks g = new StreamWatermarks(10, 1000, () -> NOW[0]);
+        Out out = new Out();
+        NOW[0] = 1500;
+        g.onPeriodicEmit(out);
+        g.onPeriodicEmit(out);
+        assertEquals(List.of("idle"), out.calls);            // idle is announced once
+        g.onEvent(p(200, false), 200, out);
+        g.onPeriodicEmit(out);
+        assertEquals("wm 189", out.last());
+    }
+
+    @Test
+    void aPartitionWithThisRunsDataStaysActiveWhileQuiet() {
+        // back-pressured: no new records for a long time, other partitions may be at their end
         NOW[0] = 0;
         StreamWatermarks g = new StreamWatermarks(10, 1000, () -> NOW[0]);
         Out out = new Out();
         g.onEvent(p(100, false), 100, out);
+        for (int i = 1; i <= 5; i++) {
+            NOW[0] = i * 60_000L;
+            g.onPeriodicEmit(out);
+            assertEquals("wm 89", out.last());
+        }
+        assertFalse(out.calls.contains("idle"));
+        g.onEvent(p(1L << 60, true), 1L << 60, out);
         g.onPeriodicEmit(out);
-        assertEquals("wm 89", out.last());
-        NOW[0] = 1500;
-        g.onPeriodicEmit(out);
-        g.onPeriodicEmit(out);
-        assertEquals(List.of("wm 89", "idle"), out.calls);   // idle is announced once
-        g.onEvent(p(200, false), 200, out);
-        g.onPeriodicEmit(out);
-        assertEquals("wm 189", out.last());
+        assertEquals("wm " + ((1L << 60) - 11), out.last());
     }
 
     @Test
@@ -81,13 +96,12 @@ class StreamWatermarksTest {
         NOW[0] = 0;
         StreamWatermarks g = new StreamWatermarks(10, 1000, () -> NOW[0]);
         Out out = new Out();
-        g.onEvent(p(100, false), 100, out);
         NOW[0] = 900;
         g.onEvent(p(5_000, true), Long.MIN_VALUE, out);      // timestamp assigner gave it MIN
         assertFalse(g.ended());
         NOW[0] = 1500;
         g.onPeriodicEmit(out);
-        assertEquals("idle", out.last());
+        assertEquals(List.of("idle"), out.calls);            // still a partition without this run's data
     }
 
     @Test

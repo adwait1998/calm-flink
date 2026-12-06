@@ -7,6 +7,10 @@ $log = Join-Path $repo "runs\logs\pause-all.log"
 function Out-Log([string]$s) { Add-Content -Path $log -Value "[$(Get-Date -Format HH:mm:ss)] $s" -Encoding UTF8 }
 Set-Content -Path $log -Value "pause-all $(Get-Date -Format s)" -Encoding UTF8
 $me = $PID
+# The benchmark loop first, or it would record the run stopped below as failed and start the next one
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProcessId -ne $me -and $_.CommandLine -and $_.CommandLine -match "phase4\.ps1" } |
+    ForEach-Object { Out-Log "stopping the benchmark loop, pid $($_.ProcessId)"; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
     Where-Object { $_.ProcessId -ne $me -and $_.CommandLine -and
                    ($_.CommandLine -match "phase1\.ps1|calm_bench replay|calm_finetune|calm_model_server") } |

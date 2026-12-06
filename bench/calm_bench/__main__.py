@@ -94,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     jr.add_argument("--judge-url", default="http://judge:8001")
     jr.add_argument("--timeout", type=float, default=3600)
     jr.add_argument("--phase", default="phase2", help="output folder under runs/ (phase2 | phase3)")
+    jr.add_argument("--expect-scored", type=int, default=0,
+                    help="also wait until the run has scored this many points (the whole stream)")
     sc = sub.add_parser("judge-spotcheck", help="Phase 2: plots of sampled verdicts for a hand check")
     sc.add_argument("--set", default="WSD_94")
     sc.add_argument("--run-id", required=True)
@@ -110,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     vt = sub.add_parser("version-timeline", help="Phase 3: which model version scored which points")
     vt.add_argument("--run-id", required=True)
     vt.add_argument("--warehouse", default="/warehouse")
+    vt.add_argument("--phase", default="phase3", help="output folder under runs/")
     fa = sub.add_parser("final-auc", help="Phase 3: hold-out AUC with each series' final fine-tuned model")
     fa.add_argument("--run-id", required=True)
     fa.add_argument("--set", default="WSD_94")
@@ -117,6 +120,30 @@ def main(argv: list[str] | None = None) -> int:
     fa.add_argument("--baseline", type=Path, help="default: runs/baseline")
     fa.add_argument("--device", default=None)
     fa.add_argument("--all-versions", action="store_true", help="score the base model and every saved version")
+    fa.add_argument("--phase", default="phase3", help="output folder under runs/")
+    bu = sub.add_parser("budget", help="Phase 4: static-model flags on every training portion -> cost estimate")
+    bu.add_argument("--set", default="extended")
+    bu.add_argument("--device", default=None)
+    p4n = sub.add_parser("phase4-next", help="Phase 4: the next series to run, as JSON (resume, judge cap)")
+    p4s = sub.add_parser("phase4-status", help="Phase 4: progress table -> runs/phase4/progress.md")
+    for x in (p4n, p4s):
+        x.add_argument("--set", default="extended")
+        x.add_argument("--only", default="", help="comma-separated series instead of the set (dry run)")
+        x.add_argument("--cap-usd", type=float, default=25.0, help="total judge spend of all Phase 4 runs")
+    p4p = sub.add_parser("phase4-report", help="Phase 4: RESULTS.md and figures -> runs/phase4/report/")
+    p4p.add_argument("--set", default="extended")
+    p4p.add_argument("--only", default="", help="comma-separated series instead of the set")
+    p4p.add_argument("--cap-usd", type=float, default=25.0)
+    sub.add_parser("phase4-clean", help="Phase 4: delete model files of stopped runs (no run may be going)")
+    p4n.add_argument("--since", default="", help="count failures from this ISO time on (the runner's start)")
+    p4r = sub.add_parser("phase4-result", help="Phase 4: one run's numbers -> runs/phase4/<run>/result.json")
+    p4r.add_argument("--run-id", required=True)
+    p4r.add_argument("--series", required=True)
+    p4r.add_argument("--rc", type=int, required=True, help="exit code of the run script")
+    p4r.add_argument("--started", required=True)
+    p4r.add_argument("--finished", required=True)
+    p4r.add_argument("--judge-url", default="http://localhost:8001")
+    p4r.add_argument("--prune-models", action="store_true", help="delete the run's model files but the final one")
     dc = sub.add_parser("check-dashboard", help="run every Grafana panel query against Prometheus")
     dc.add_argument("--dashboard", type=Path, default=Path("infra/grafana/dashboards/calm-pipeline.json"))
     dc.add_argument("--prom", default="http://localhost:9090")
@@ -173,7 +200,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all(r.get("verdict") in ("exact", "near") for r in rows) else 3
     elif a.cmd == "judge-report":
         from .judge_report import run_report
-        s = run_report(a.run_id, a.warehouse, a.judge_url, runs_dir() / a.phase / a.run_id, a.timeout)
+        from .judge_report import stream_incomplete
+        s = run_report(a.run_id, a.warehouse, a.judge_url, runs_dir() / a.phase / a.run_id, a.timeout,
+                       expect_scored=a.expect_scored)
+        if stream_incomplete(s):
+            return 8        # the stream stopped short (phase1.ps1 then skips fine-tuning)
         ok = s["verdicts"] and not (s["missing"] or s["duplicates"] or s["unexpected"])
         return 0 if ok else 7
     elif a.cmd == "judge-spotcheck":
@@ -199,13 +230,58 @@ def main(argv: list[str] | None = None) -> int:
         print(kr_report(a.run_id, kr_runs(read_verdicts(a.warehouse, a.run_id))))
     elif a.cmd == "version-timeline":
         from .version_timeline import run as vt_run
-        vt_run(a.run_id, a.warehouse, runs_dir() / "phase3" / a.run_id)
+        vt_run(a.run_id, a.warehouse, runs_dir() / a.phase / a.run_id)
     elif a.cmd == "final-auc":
         from .final_auc import run as fa_run
-        out = runs_dir() / "phase3" / a.run_id
+        out = runs_dir() / a.phase / a.run_id
         series = [datasets.load_series(n) for n in datasets.resolve_set(a.set)]
         fa_run(a.run_id, series, a.final_models or out / "final_models.json", a.baseline or runs_dir() / "baseline",
                out, a.device, a.all_versions)
+    elif a.cmd == "budget":
+        from .budget import run as budget_run
+        from .timesfm_wrapper import make_forecaster
+        fc = make_forecaster("timesfm", device=a.device)
+        index = datasets.load_index()
+        budget_run(datasets.resolve_set(a.set), fc, runs_dir() / "phase4", runs_dir() / "baseline",
+                   lambda n: datasets.load_series(n, index))
+    elif a.cmd in ("phase4-next", "phase4-status", "phase4-result", "phase4-clean", "phase4-report"):
+        import json
+
+        from . import phase4
+        root = runs_dir() / "phase4"
+        if a.cmd == "phase4-clean":
+            from .paths import repo_root
+            n, b = phase4.clean_orphans(repo_root() / "models", root)
+            print(json.dumps({"files": n, "gb": round(b / 1e9, 2)}))
+            return 0
+        if a.cmd == "phase4-result":
+            out = root / a.run_id
+            b = phase4.load_budget(root).get(a.series, {})
+            res = phase4.collect(a.run_id, a.series, a.rc, a.started, a.finished, out, a.judge_url,
+                                 expect_scored=int(b.get("scored") or 0))
+            if a.prune_models:
+                from .paths import repo_root
+                keep = {res["final_model"]} if res["status"] == "ok" and res["final_model"] else set()
+                n, b = phase4.prune_models(repo_root() / "models", a.run_id, keep)   # a failed run keeps nothing
+                res["pruned_files"], res["pruned_gb"] = n, round(b / 1e9, 2)
+            phase4.write_result(res, out)
+            print(json.dumps(res))
+            return 0
+        series = [x.strip() for x in a.only.split(",") if x.strip()] or datasets.resolve_set(a.set)
+        budget, results = phase4.load_budget(root), phase4.load_results(root)
+        if a.cmd == "phase4-report":
+            from .phase4_report import run as report_run
+            print(f"wrote {report_run(root, series, root / 'report')}")
+            return 0
+        if a.cmd == "phase4-next":
+            print(json.dumps(phase4.next_series(series, budget, results, a.cap_usd, since=a.since,
+                                                extra_spent=phase4.set_aside_spend(root))))
+        else:
+            from .paths import repo_root
+            text = phase4.progress(series, budget, results, a.cap_usd, repo_root() / "models",
+                                   extra_spent=phase4.set_aside_spend(root))
+            (root / "progress.md").write_text(text, encoding="utf-8")
+            print(text)
     elif a.cmd == "check-dashboard":
         import time as _time
         from .dashboard_check import check, failed, report as dash_report

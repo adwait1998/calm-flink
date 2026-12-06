@@ -71,7 +71,7 @@ def cmd_worker(a) -> int:
     models = Path(a.models_dir or repo / "models")
     reg = Registry(a.registry or models / "finetune-registry.sqlite")
     cfg = TrainConfig(device=a.device, trainable=a.trainable, epochs=a.epochs, threads=a.threads)
-    w = Worker(reg, models, finetune_batch, cfg, metrics=_Metrics(a.metrics_port))
+    w = Worker(reg, models, finetune_batch, cfg, metrics=_Metrics(a.metrics_port), keep_files=a.keep_files)
     stopping = {"flag": False}
     signal.signal(signal.SIGINT, lambda *_: stopping.update(flag=True))
     signal.signal(signal.SIGTERM, lambda *_: stopping.update(flag=True))
@@ -114,8 +114,9 @@ def cmd_wait(a) -> int:
     reg = Registry(a.registry or models / "finetune-registry.sqlite")
     out = Path(a.out) if a.out else repo / "runs" / "phase3" / a.run_id / "final_models.json"
     status = Path(a.status) if a.status else repo / "runs" / "logs" / "finetune-status.json"
-    return wait(a.run_id, a.bootstrap, reg, status, a.model_server or None, out, a.batch_topic,
-                a.quiet, a.timeout, log=lambda m: print(m, flush=True))
+    ms = None if (a.model_server or "").strip().lower() in ("", "none") else a.model_server
+    return wait(a.run_id, a.bootstrap, reg, status, ms, out, a.batch_topic,
+                a.quiet, a.timeout, log=lambda m: print(m, flush=True), worker_pid=a.worker_pid or None)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -144,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
     wk.add_argument("--threads", type=int, default=0)
     wk.add_argument("--metrics-port", type=int, default=8002)
     wk.add_argument("--run-id", default="", help="train only these runs' batches (comma-separated; empty = all)")
+    wk.add_argument("--keep-files", type=int, default=0,
+                    help="keep only the newest N model files per run and series (0 = keep all)")
     vs = sub.add_parser("versions", help="model versions trained for a run (JSON)")
     vs.add_argument("--run-id", required=True)
     vs.add_argument("--models-dir", default="")
@@ -153,13 +156,14 @@ def main(argv: list[str] | None = None) -> int:
     wt.add_argument("--run-id", required=True)
     wt.add_argument("--bootstrap", default="localhost:19092")
     wt.add_argument("--batch-topic", default="finetune.batches")
-    wt.add_argument("--model-server", default="http://127.0.0.1:8000")
+    wt.add_argument("--model-server", default="http://127.0.0.1:8000", help="none = do not check what it serves")
     wt.add_argument("--models-dir", default="")
     wt.add_argument("--registry", default="")
     wt.add_argument("--status", default="")
     wt.add_argument("--out", default="")
     wt.add_argument("--quiet", type=float, default=30, help="seconds without a new batch")
     wt.add_argument("--timeout", type=float, default=3600)
+    wt.add_argument("--worker-pid", type=int, default=0, help="exit with 4 as soon as this process is gone")
     a = ap.parse_args(argv)
     return {"probe": cmd_probe, "worker": cmd_worker, "versions": cmd_versions, "wait": cmd_wait}[a.cmd](a)
 
